@@ -1,0 +1,19 @@
+{
+  "_comment": "Source directories in dependency order. Each is built with an in-tree M=<path> build; 'symbol' documents the Kconfig option that owns the module. Modules are never loaded by the build.",
+  "requested": ["nvmet", "nvme-loop", "btrfs"],
+  "pulled_in_by_kconfig": ["xor-neon", "raid6_pq", "xor", "xxhash_generic", "nvme-fabrics"],
+  "modules": [
+    {"path": "arch/arm64/lib",     "module": "xor-neon",       "symbol": "CONFIG_XOR_BLOCKS"},
+    {"path": "lib/raid6",           "module": "raid6_pq",       "symbol": "CONFIG_RAID6_PQ"},
+    {"path": "crypto",              "module": "xor",            "symbol": "CONFIG_XOR_BLOCKS"},
+    {"path": "crypto",              "module": "xxhash_generic", "symbol": "CONFIG_CRYPTO_XXHASH"},
+    {"path": "drivers/nvme/host",   "module": "nvme-fabrics",   "symbol": "CONFIG_NVME_FABRICS"},
+    {"path": "drivers/nvme/target", "module": "nvmet",          "symbol": "CONFIG_NVME_TARGET"},
+    {"path": "drivers/nvme/target", "module": "nvme-loop",      "symbol": "CONFIG_NVME_TARGET_LOOP"},
+    {"path": "fs/btrfs",            "module": "btrfs",          "symbol": "CONFIG_BTRFS_FS"}
+  ],
+  "extra_cflags": {
+    "drivers/nvme/host":   ["-I{src}/drivers/nvme/host"],
+    "drivers/nvme/target": ["-I{src}/drivers/nvme/target"]
+  }
+}

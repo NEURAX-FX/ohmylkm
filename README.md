@@ -19,6 +19,7 @@ inet NAT and software flow offloading, plus Magisk packaging and loader scripts.
 | `nftables-mt6989/magisk/` | Magisk module source; `post-fs-data.sh` loads the modules |
 | `nftables-mt6989/load.sh` | Manual one-shot loader for adb/root shell |
 | `mali-pidns-r44p1/` | Validated-callsite auxiliary LKM for Mali r44p1 context creation in PID namespaces; no GPU-module replacement (device validation pending) |
+| `storage-mt6989/` | NVMe target (loopback) and Btrfs external LKMs, built from the pinned source without patches |
 | `hybridswap-zram-mt6989/` | External LKM for the built-in Hybridswap loglevel getter and tagged printk calls |
 
 ## Not included

@@ -1,0 +1,13 @@
+# Build products are reproducible and must not be committed.
+*.o
+*.ko
+*.cmd
+*.mod
+*.mod.c
+Module.symvers
+modules.order
+output/
+reports/logs/
+reports/*.json
+reports/*.symvers
+__pycache__/

@@ -1,0 +1,10 @@
+# Options enabled for the storage module set. Everything else stays as the host
+# kernel was built (see inputs/target.config of nftables-mt6989).
+CONFIG_LOCALVERSION="-android14-oki-xiaoxiaow"
+# CONFIG_LOCALVERSION_AUTO is not set
+CONFIG_NVME_TARGET=m
+CONFIG_NVME_TARGET_LOOP=m
+CONFIG_BTRFS_FS=m
+# Every distribution kernel ships Btrfs with POSIX ACL support; the host has
+# CONFIG_FS_POSIX_ACL=y. This option only affects code inside fs/btrfs.
+CONFIG_BTRFS_FS_POSIX_ACL=y
