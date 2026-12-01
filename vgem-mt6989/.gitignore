@@ -1,0 +1,8 @@
+# Build products are reproducible and must not be committed.
+*.o
+*.ko
+*.cmd
+*.mod
+*.mod.c
+Module.symvers
+modules.order
