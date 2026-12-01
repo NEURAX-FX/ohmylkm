@@ -1,0 +1,1280 @@
+diff --git a/README.md b/README.md
+index 8fd49a7..a2485c4 100644
+--- a/README.md
++++ b/README.md
+@@ -18,6 +18,8 @@ inet NAT and software flow offloading, plus Magisk packaging and loader scripts.
+ | `nftables-mt6989/tests/` | Regression tests for scripts and generated ELF metadata |
+ | `nftables-mt6989/magisk/` | Magisk module source; `post-fs-data.sh` loads the modules |
+ | `nftables-mt6989/load.sh` | Manual one-shot loader for adb/root shell |
++| `mali-pidns-r44p1/` | Validated-callsite auxiliary LKM for Mali r44p1 context creation in PID namespaces; no GPU-module replacement (device validation pending) |
++| `vgem-mt6989/` | Upstream DRM VGEM external LKM, built against the pinned MT6989 kernel ABI |
+ 
+ ## Not included
+ 
+diff --git a/mali-pidns-r44p1/.gitignore b/mali-pidns-r44p1/.gitignore
+new file mode 100644
+index 0000000..05ac796
+--- /dev/null
++++ b/mali-pidns-r44p1/.gitignore
+@@ -0,0 +1,10 @@
++*.o
++*.ko
++*.mod
++*.mod.c
++.*.cmd
++Module.symvers
++modules.order
++.tmp_versions/
++output/
++logs/
+diff --git a/mali-pidns-r44p1/Makefile b/mali-pidns-r44p1/Makefile
+new file mode 100644
+index 0000000..fab390e
+--- /dev/null
++++ b/mali-pidns-r44p1/Makefile
+@@ -0,0 +1,24 @@
++# SPDX-License-Identifier: GPL-2.0-only
++ifneq ($(KERNELRELEASE),)
++obj-m := mali_pidns.o
++else
++KDIR ?=
++JOBS ?= 2
++HOSTCC ?= cc
++
++.PHONY: all modules clean test
++all: modules
++modules:
++	@test -n "$(KDIR)" || { echo 'Set KDIR to the matching prepared kernel build directory' >&2; exit 1; }
++	$(MAKE) -C "$(KDIR)" M="$(CURDIR)" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j$(JOBS) modules
++clean:
++	@test -n "$(KDIR)"
++	$(MAKE) -C "$(KDIR)" M="$(CURDIR)" clean
++test:
++	@set -eu; bin=$$(mktemp /tmp/mali-pidns-test.XXXXXX); \
++	trap 'rm -f "$$bin"' EXIT; \
++	for src in tests/logic_test.c tests/dump_guard_test.c; do \
++		$(HOSTCC) -std=c11 -Wall -Wextra -Werror "$$src" -o "$$bin"; \
++		"$$bin"; \
++	done
++endif
+diff --git a/mali-pidns-r44p1/mali_pidns.c b/mali-pidns-r44p1/mali_pidns.c
+new file mode 100644
+index 0000000..bc59471
+--- /dev/null
++++ b/mali-pidns-r44p1/mali_pidns.c
+@@ -0,0 +1,426 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MT6989 Mali r44p1 PID namespace workaround and optional KCPU dump guard.
++ * Probe validated callsites/entry only; never write driver text directly.
++ */
++#include <linux/atomic.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/kallsyms.h>
++#include <linux/kernel.h>
++#include <linux/kprobes.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/pid.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/version.h>
++#include <asm/byteorder.h>
++#include <asm/ptrace.h>
++
++#include "pidns_logic.h"
++#include "dump_guard_logic.h"
++
++#if !defined(CONFIG_ARM64) || !defined(CONFIG_KPROBES) || !defined(CONFIG_KALLSYMS)
++#error "mali_pidns requires ARM64, KPROBES and KALLSYMS"
++#endif
++#if KERNEL_VERSION(6, 1, 115) != LINUX_VERSION_CODE
++#error "Audit this workaround before using it on a different kernel version"
++#endif
++
++#define INIT_SYMBOL "kbase_context_common_init"
++#define DUMP_SYMBOL "kbasep_csf_sync_kcpu_dump_locked"
++#define MAX_INIT_BYTES (16 * 1024)
++
++/* Use the actual /proc/kallsyms module suffix; empty means built-in. */
++static char *driver = "mali_kbase_mt6989_r44";
++module_param(driver, charp, 0400);
++MODULE_PARM_DESC(driver, "GPU module name; empty for a built-in driver");
++
++/* No live enable/disable knob: unload and reload deliberately. */
++static bool apply;
++module_param(apply, bool, 0400);
++MODULE_PARM_DESC(apply, "0: observe only (default), 1: correct the TGID argument");
++
++static bool dump_guard;
++module_param(dump_guard, bool, 0400);
++MODULE_PARM_DESC(dump_guard, "1: skip NULL-file KCPU dump at validated function entry");
++
++static struct kprobe dump_probe;
++static bool dump_registered;
++static atomic64_t dump_hits = ATOMIC64_INIT(0);
++static atomic64_t dump_skipped = ATOMIC64_INIT(0);
++static atomic64_t dump_conflicts = ATOMIC64_INIT(0);
++static atomic64_t dump_invalid = ATOMIC64_INIT(0);
++
++static struct kprobe callsite_probe;
++static atomic64_t hits = ATOMIC64_INIT(0);
++static atomic64_t namespace_hits = ATOMIC64_INIT(0);
++static atomic64_t rewritten = ATOMIC64_INIT(0);
++static atomic64_t mismatches = ATOMIC64_INIT(0);
++static atomic64_t conflicts = ATOMIC64_INIT(0);
++
++static int counter_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE, "%lld\n",
++			 (long long)atomic64_read((atomic64_t *)kp->arg));
++}
++
++static const struct kernel_param_ops counter_ops = {
++	.get = counter_get,
++};
++module_param_cb(hits, &counter_ops, &hits, 0444);
++module_param_cb(namespace_hits, &counter_ops, &namespace_hits, 0444);
++module_param_cb(rewritten, &counter_ops, &rewritten, 0444);
++module_param_cb(mismatches, &counter_ops, &mismatches, 0444);
++module_param_cb(conflicts, &counter_ops, &conflicts, 0444);
++module_param_cb(dump_hits, &counter_ops, &dump_hits, 0444);
++module_param_cb(dump_skipped, &counter_ops, &dump_skipped, 0444);
++module_param_cb(dump_conflicts, &counter_ops, &dump_conflicts, 0444);
++module_param_cb(dump_invalid, &counter_ops, &dump_invalid, 0444);
++
++static int locally_enabled_get(char *buf, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(buf, PAGE_SIZE, "%u\n",
++			 !(READ_ONCE(callsite_probe.flags) &
++			   (KPROBE_FLAG_DISABLED | KPROBE_FLAG_GONE)));
++}
++
++static int missed_get(char *buf, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(buf, PAGE_SIZE, "%lu\n",
++			 READ_ONCE(callsite_probe.nmissed));
++}
++
++static const struct kernel_param_ops locally_enabled_ops = { .get = locally_enabled_get };
++static const struct kernel_param_ops missed_ops = { .get = missed_get };
++module_param_cb(locally_enabled, &locally_enabled_ops, NULL, 0444);
++module_param_cb(nmissed, &missed_ops, NULL, 0444);
++
++static int dump_enabled_get(char *buf, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(dump_registered) &&
++			 !(READ_ONCE(dump_probe.flags) &
++			   (KPROBE_FLAG_DISABLED | KPROBE_FLAG_GONE)));
++}
++
++static int dump_missed_get(char *buf, const struct kernel_param *kp)
++{
++	(void)kp;
++	return scnprintf(buf, PAGE_SIZE, "%lu\n", READ_ONCE(dump_probe.nmissed));
++}
++
++static const struct kernel_param_ops dump_enabled_ops = { .get = dump_enabled_get };
++static const struct kernel_param_ops dump_missed_ops = { .get = dump_missed_get };
++module_param_cb(dump_locally_enabled, &dump_enabled_ops, NULL, 0444);
++module_param_cb(dump_nmissed, &dump_missed_ops, NULL, 0444);
++
++static int dump_guard_pre(struct kprobe *p, struct pt_regs *regs)
++{
++	atomic64_inc(&dump_hits);
++	if (READ_ONCE(p->list.next) != &p->list) {
++		atomic64_inc(&dump_conflicts);
++		return 0;
++	}
++	if (!dump_guard || regs->regs[1])
++		return 0;
++	if (!mali_dump_guard_redirect(regs->regs[1], dump_guard, true,
++				      (unsigned long)p->addr, regs->regs[30],
++				      &regs->regs[0], &regs->pc)) {
++		atomic64_inc(&dump_invalid);
++		return 0;
++	}
++	/* Entry PAC/SCS and stack setup have NOT executed. SP/X18/FP/LR stay intact. */
++	atomic64_inc(&dump_skipped);
++	return 1;
++}
++
++NOKPROBE_SYMBOL(dump_guard_pre);
++
++static int context_pid_pre(struct kprobe *p, struct pt_regs *regs)
++{
++	int global_tgid, virtual_tgid;
++	u32 argument, replacement;
++
++	atomic64_inc(&hits);
++	/* Aggregated probes share a mutable register frame: do not participate. */
++	if (unlikely(READ_ONCE(p->list.next) != &p->list)) {
++		atomic64_inc(&conflicts);
++		return 0;
++	}
++	/* Exported helper avoids depending on private task_struct offsets. */
++	global_tgid = __task_pid_nr_ns(current, PIDTYPE_TGID, &init_pid_ns);
++	virtual_tgid = __task_pid_nr_ns(current, PIDTYPE_TGID, NULL);
++	argument = (u32)regs->regs[0];
++	if (unlikely(global_tgid <= 0 || virtual_tgid <= 0 ||
++		     argument != (u32)global_tgid)) {
++		atomic64_inc(&mismatches);
++		return 0;
++	}
++	if (global_tgid != virtual_tgid)
++		atomic64_inc(&namespace_hits);
++	replacement = mali_pid_argument(argument, global_tgid, virtual_tgid, apply);
++	if (replacement != argument) {
++		regs->regs[0] = replacement;
++		atomic64_inc(&rewritten);
++	}
++	/* Kprobes simulates the original BL; original PID reference handling runs. */
++	return 0;
++}
++
++NOKPROBE_SYMBOL(context_pid_pre);
++
++static int read_insn(unsigned long address, u32 *insn)
++{
++	__le32 value;
++	int ret;
++
++	ret = copy_from_kernel_nofault(&value, (const void *)address, sizeof(value));
++	if (!ret)
++		*insn = le32_to_cpu(value);
++	return ret;
++}
++
++/* Caller holds RCU while inspecting GPU module text and kallsyms. */
++static int symbol_extent(unsigned long address, const char *name,
++			 const char *owner, unsigned long *size)
++{
++	char text[KSYM_SYMBOL_LEN];
++	char expected[MODULE_NAME_LEN + 4];
++	char *plus, *slash, *end;
++	unsigned long offset;
++
++	sprint_symbol(text, address);
++	plus = strchr(text, '+');
++	if (!plus)
++		return -ENOENT;
++	*plus++ = '\0';
++	if (strcmp(text, name))
++		return -EINVAL;
++	slash = strchr(plus, '/');
++	if (!slash)
++		return -EINVAL;
++	*slash++ = '\0';
++	if (kstrtoul(plus, 0, &offset) || offset)
++		return -EINVAL;
++	end = strchr(slash, ' ');
++	if (end)
++		*end++ = '\0';
++	if (kstrtoul(slash, 0, size) || !*size)
++		return -EINVAL;
++	if (owner[0]) {
++		snprintf(expected, sizeof(expected), "[%s]", owner);
++		if (!end || strcmp(end, expected))
++			return -EINVAL;
++	} else if (end) {
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static bool calls_find_get_pid(unsigned long pc, u32 insn,
++			       unsigned long find_address)
++{
++	mali_u64 target, resolved;
++	u32 adrp, add, br;
++
++	if (!mali_decode_bl(insn, pc, &target))
++		return false;
++	if (target == find_address)
++		return true;
++	if (read_insn(target, &adrp) || read_insn(target + 4, &add) ||
++	    read_insn(target + 8, &br))
++		return false;
++	return mali_decode_plt(adrp, add, br, target, &resolved) &&
++		resolved == find_address;
++}
++
++static int __init enable_exclusive_probe(struct kprobe *probe)
++{
++	int ret;
++
++	if (READ_ONCE(probe->list.next) != &probe->list)
++		return -EBUSY;
++	ret = enable_kprobe(probe);
++	if (ret)
++		return ret;
++	if (kprobe_disabled(probe))
++		return -EAGAIN;
++	if (READ_ONCE(probe->list.next) != &probe->list)
++		return -EBUSY;
++	return 0;
++}
++
++static int __init register_dump_guard(void)
++{
++	char qualified[MODULE_NAME_LEN + sizeof(DUMP_SYMBOL) + 1];
++	unsigned long size;
++	u32 next;
++	int ret;
++
++	if (IS_ENABLED(CONFIG_ARM64_BTI_KERNEL))
++		return -EOPNOTSUPP;
++	if (driver[0])
++		snprintf(qualified, sizeof(qualified), "%s:%s", driver, DUMP_SYMBOL);
++	else
++		strscpy(qualified, DUMP_SYMBOL, sizeof(qualified));
++	dump_probe.symbol_name = qualified;
++	dump_probe.flags = KPROBE_FLAG_DISABLED;
++	dump_probe.pre_handler = dump_guard_pre;
++	ret = register_kprobe(&dump_probe);
++	if (ret)
++		return ret;
++	WRITE_ONCE(dump_registered, true);
++
++	rcu_read_lock();
++	ret = symbol_extent((unsigned long)dump_probe.addr, DUMP_SYMBOL, driver, &size);
++	if (!ret && (size < 8 || size > MAX_INIT_BYTES || size % 4 ||
++		     !(dump_probe.flags & KPROBE_FLAG_ON_FUNC_ENTRY)))
++		ret = -EOPNOTSUPP;
++	if (!ret)
++		ret = read_insn((unsigned long)dump_probe.addr + 4, &next);
++	if (!ret && !mali_dump_entry_supported(dump_probe.opcode, next))
++		ret = -EOPNOTSUPP;
++	if (!ret && kprobe_gone(&dump_probe))
++		ret = -ESTALE;
++	rcu_read_unlock();
++	dump_probe.symbol_name = NULL;
++	if (!ret)
++		ret = enable_exclusive_probe(&dump_probe);
++	if (ret) {
++		unregister_kprobe(&dump_probe);
++		WRITE_ONCE(dump_registered, false);
++		return ret;
++	}
++	pr_info("mali_pidns: %s entry validated, NULL-file dump guard enabled\n", qualified);
++	return 0;
++}
++
++static void unregister_dump_guard(void)
++{
++	if (READ_ONCE(dump_registered)) {
++		unregister_kprobe(&dump_probe);
++		WRITE_ONCE(dump_registered, false);
++	}
++}
++
++static int __init mali_pidns_init(void)
++{
++	struct kprobe locator = { .flags = KPROBE_FLAG_DISABLED };
++	struct kprobe find = {
++		.symbol_name = "find_get_pid",
++		.flags = KPROBE_FLAG_DISABLED,
++	};
++	char qualified[MODULE_NAME_LEN + sizeof(INIT_SYMBOL) + 1];
++	unsigned long start, size, find_size, offset, call_offset = 0;
++	unsigned int matches = 0;
++	u32 insn, call_insn = 0;
++	int ret;
++
++	if (!driver || strlen(driver) >= MODULE_NAME_LEN || strchr(driver, ':'))
++		return -EINVAL;
++	if (driver[0])
++		snprintf(qualified, sizeof(qualified), "%s:%s", driver, INIT_SYMBOL);
++	else
++		strscpy(qualified, INIT_SYMBOL, sizeof(qualified));
++	locator.symbol_name = qualified;
++	ret = register_kprobe(&find);
++	if (ret)
++		return ret;
++	ret = register_kprobe(&locator);
++	if (ret)
++		goto unregister_find;
++
++	/* Prevent module memory reclamation during the bounded scan. */
++	rcu_read_lock();
++	start = (unsigned long)locator.addr;
++	ret = symbol_extent(start, INIT_SYMBOL, driver, &size);
++	if (ret || size > MAX_INIT_BYTES || size % 4) {
++		ret = ret ? ret : -EOPNOTSUPP;
++		goto unlock;
++	}
++	ret = symbol_extent((unsigned long)find.addr, "find_get_pid", "", &find_size);
++	if (ret)
++		goto unlock;
++	for (offset = 0; offset < size; offset += 4) {
++		ret = read_insn(start + offset, &insn);
++		if (ret)
++			goto unlock;
++		if (calls_find_get_pid(start + offset, insn, (unsigned long)find.addr)) {
++			matches++;
++			call_offset = offset;
++			call_insn = insn;
++		}
++	}
++	if (matches != 1) {
++		pr_err("mali_pidns: expected one find_get_pid BL, found %u; refusing\n",
++		       matches);
++		ret = -EOPNOTSUPP;
++	}
++unlock:
++	rcu_read_unlock();
++	if (ret)
++		goto unregister_locator;
++
++	callsite_probe.symbol_name = qualified;
++	callsite_probe.offset = call_offset;
++	callsite_probe.pre_handler = context_pid_pre;
++	callsite_probe.flags = KPROBE_FLAG_DISABLED;
++	ret = register_kprobe(&callsite_probe);
++	if (ret)
++		goto unregister_locator;
++	/* Detect unload/reload or another probe changing the candidate instruction. */
++	if ((unsigned long)callsite_probe.addr != start + call_offset ||
++	    callsite_probe.opcode != call_insn || kprobe_gone(&locator)) {
++		ret = -ESTALE;
++		goto unregister_callsite;
++	}
++	/* symbol_name must outlive this init frame, even after registration. */
++	callsite_probe.symbol_name = NULL;
++	if (dump_guard) {
++		ret = register_dump_guard();
++		if (ret)
++			goto unregister_callsite;
++	}
++	ret = enable_exclusive_probe(&callsite_probe);
++	if (ret)
++		goto unregister_callsite;
++	unregister_kprobe(&locator);
++	unregister_kprobe(&find);
++	pr_info("mali_pidns: %s+0x%lx validated, mode=%s\n",
++		qualified, call_offset, apply ? "apply" : "observe");
++	return 0;
++
++unregister_callsite:
++	unregister_dump_guard();
++	unregister_kprobe(&callsite_probe);
++unregister_locator:
++	unregister_kprobe(&locator);
++unregister_find:
++	unregister_kprobe(&find);
++	pr_err("mali_pidns: registration/validation failed: %d\n", ret);
++	return ret;
++}
++
++static void __exit mali_pidns_exit(void)
++{
++	unregister_kprobe(&callsite_probe);
++	unregister_dump_guard();
++	pr_info("mali_pidns: removed, hits=%lld rewritten=%lld mismatches=%lld\n",
++		(long long)atomic64_read(&hits), (long long)atomic64_read(&rewritten),
++		(long long)atomic64_read(&mismatches));
++	pr_info("mali_pidns: dump guard removed, hits=%lld skipped=%lld conflicts=%lld invalid=%lld\n",
++		(long long)atomic64_read(&dump_hits), (long long)atomic64_read(&dump_skipped),
++		(long long)atomic64_read(&dump_conflicts), (long long)atomic64_read(&dump_invalid));
++}
++
++module_init(mali_pidns_init);
++module_exit(mali_pidns_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("MT6989 Mali r44p1 PID namespace fix and optional KCPU dump guard");
++MODULE_VERSION("1.1");
+diff --git a/mali-pidns-r44p1/pidns_logic.h b/mali-pidns-r44p1/pidns_logic.h
+new file mode 100644
+index 0000000..430790e
+--- /dev/null
++++ b/mali-pidns-r44p1/pidns_logic.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef MALI_PIDNS_LOGIC_H
++#define MALI_PIDNS_LOGIC_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++typedef u32 mali_u32;
++typedef u64 mali_u64;
++typedef s64 mali_s64;
++#else
++#include <stdbool.h>
++#include <stdint.h>
++typedef uint32_t mali_u32;
++typedef uint64_t mali_u64;
++typedef int64_t mali_s64;
++#endif
++
++static inline mali_s64 mali_sign_extend(mali_u64 value, unsigned int bits)
++{
++	mali_u64 sign = (mali_u64)1 << (bits - 1);
++
++	return (mali_s64)(value & (sign - 1)) - (mali_s64)(value & sign);
++}
++
++static inline bool mali_decode_bl(mali_u32 insn, mali_u64 pc,
++				  mali_u64 *target)
++{
++	if ((insn & 0xfc000000U) != 0x94000000U)
++		return false;
++	*target = pc + mali_sign_extend(insn & 0x03ffffffU, 26) * 4;
++	return true;
++}
++
++/* Only the exact Linux 6.1 arm64 module PLT sequence is accepted. */
++static inline bool mali_decode_plt(mali_u32 adrp, mali_u32 add, mali_u32 br,
++				   mali_u64 pc, mali_u64 *target)
++{
++	mali_u64 imm;
++
++	if ((adrp & 0x9f00001fU) != 0x90000010U ||
++	    (add & 0xffc003ffU) != 0x91000210U || br != 0xd61f0200U)
++		return false;
++	imm = ((adrp >> 29) & 3) | (((adrp >> 5) & 0x7ffffU) << 2);
++	*target = (pc & ~(mali_u64)0xfff) +
++		mali_sign_extend(imm, 21) * 4096 + ((add >> 10) & 0xfff);
++	return true;
++}
++
++static inline mali_u32 mali_pid_argument(mali_u32 argument, int global_tgid,
++					 int virtual_tgid, bool apply)
++{
++	if (!apply || global_tgid <= 0 || virtual_tgid <= 0 ||
++	    argument != (mali_u32)global_tgid)
++		return argument;
++	return (mali_u32)virtual_tgid;
++}
++
++#endif /* MALI_PIDNS_LOGIC_H */
+diff --git a/mali-pidns-r44p1/dump_guard_logic.h b/mali-pidns-r44p1/dump_guard_logic.h
+new file mode 100644
+index 0000000..d3afe82
+--- /dev/null
++++ b/mali-pidns-r44p1/dump_guard_logic.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef MALI_DUMP_GUARD_LOGIC_H
++#define MALI_DUMP_GUARD_LOGIC_H
++
++#include "pidns_logic.h"
++
++static inline bool mali_dump_entry_supported(mali_u32 first, mali_u32 next)
++{
++	mali_u32 imm;
++
++	/* At offset zero, before PAC signing or a dynamic-SCS push executes. */
++	if (first != 0xd503233fU && first != 0xf800865eU)
++		return false;
++	/* SUB SP, SP, #positive aligned imm12 (no shifted immediate). */
++	if ((next & 0xffc003ffU) == 0xd10003ffU) {
++		imm = (next >> 10) & 0xfff;
++		return imm && !(imm & 15);
++	}
++	/* STP X29, X30, [SP, #negative aligned imm7*8]! */
++	if ((next & 0xffc07fffU) == 0xa9807bfdU) {
++		imm = (next >> 15) & 0x7f;
++		return (imm & 0x40) && !(imm & 1);
++	}
++	return false;
++}
++
++static inline bool mali_dump_guard_redirect(mali_u64 file, bool enabled,
++					    bool exclusive, mali_u64 entry,
++					    mali_u64 lr, mali_u64 *result,
++					    mali_u64 *pc)
++{
++	if (!enabled || file || !exclusive || *pc != entry || lr == entry ||
++	    (lr >> 56) != 0xff || (lr & 3))
++		return false;
++	*result = 0;
++	*pc = lr;
++	return true;
++}
++
++#endif /* MALI_DUMP_GUARD_LOGIC_H */
+diff --git a/mali-pidns-r44p1/AUDIT.md b/mali-pidns-r44p1/AUDIT.md
+new file mode 100644
+index 0000000..56ee98e
+--- /dev/null
++++ b/mali-pidns-r44p1/AUDIT.md
+@@ -0,0 +1,106 @@
++# r44p1 PID Namespace 审计记录
++
++## 来源与验证边界
++
++- 模块仓库 `OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_mt6989`，分支 `oneplus/mt6989_v_15.0.2_ace5_race`，提交 `e7320c9131c8fa539dc0e3899e7c81eba901da21`。
++- Linux 仓库 `/home/neurax/android_kernel_oneplus_mt6989`，相同分支，提交 `b1ea2c8ce2ef0f73927a593aa450f88143e3584a`，Makefile 为 6.1.115。
++- 下文驱动相对路径根：`vendor/mediatek/kernel_modules/gpu/gpu_mali/mali_avalon/mali-r44p1/drivers/gpu/arm/midgard/`。未检查/修改旧 r32p1 来代替目标。
++- 全 r44p1 指定 PID API/字段搜索覆盖 54 个命中文件；大文件分页补齐。发现 6 个 `find_get_pid`、6 个相应 `pid_task`、1 个 `find_task_by_vpid`、2 个 `task_pid_nr`；没有其他数值 PID 任务查询、Linux 进程信号发送路径。
++- 源码查证不是设备运行证据。用户已经复现的 ioctl 错误不重复确认。本机 adb 只有 offline emulator，没有在线物理设备；未加载此 LKM。
++
++## Context 初始化及生命周期
++
++`context/mali_kbase_context.c:138-180` 保存全局 PID/TGID，`find_get_pid(kctx->tgid)` 却使用 `task_active_pid_ns(current)`，可返回 NULL 或碰撞到错误 task。`kernel/pid.c:315-319,439-470` 证明各 API 语义。原始 RCU 覆盖 `pid_task` 和 `get_task_struct`；`put_pid` 配对正确，不是本身的引用泄漏。
++
++`context/backend/mali_kbase_context_csf.c:163-180` 将 init 失败转换为 NULL；`mali_kbase_core_linux.c:630-635` 转为 ENOMEM。无需伪造成功或绕过 mm/alloc 初始化。
++
++源码首选修复 `get_task_pid(current, PIDTYPE_TGID)` 正确：helper 内部取得 RCU 并增加 pid 引用；外层 RCU 仍需覆盖后续 `pid_task`/task 引用操作。建议对应 `pid_task(..., PIDTYPE_TGID)` 明确线程组语义；非 leader 创建仍得到 leader。已有 `put_pid` 保留，不能额外 put 两次。
++
++`get_task_struct` 的引用保存在 `kctx->task`，仅 `filp != NULL`；内核 context 为 NULL。插入进程 rbtree 失败时 `:217-222` 释放 mm/task；正常 `:308-311` 释放。CSF init 表 `context/backend/mali_kbase_context_csf.c:87-117` 反向 teardown，先从设备列表移除、取消 CSF/KCPU worker，最后 common_term。KCPU 的 `cancel_work_sync/kthread_cancel_work_sync` 位于 `csf/mali_kbase_csf_kcpu.c:2470-2487`。
++
++LKM 不改这些代码，只让该次 `find_get_pid` 收到它所需要的当前 namespace TGID，所以原引用链和错误回滚仍执行。相比用 kretprobe 替换返回值，不会遗失原函数已经取得的错误 pid 引用；相比整函数接管，不复制布局/初始化顺序。
++
++## 所有 lookup 及本 LKM 覆盖
++
++| 源码位置 | 分类/影响 | LKM处理与风险 |
++|---|---|---|
++| `context/mali_kbase_context.c:150` | 确认错误；用户 ioctl 当前进程，创建失败或缓存错误 task | 唯一已修复点；运行时 BL 精确校验，W0 校正。内核插桩本身风险中；无设备实测不能降为低风险 |
++| `csf/mali_kbase_csf_kcpu.c:2275-2286` | MT6989 timeout kernel worker 实际处于 init namespace，因此该 worker lookup 的编号域相符；仍有 PID 重用及 `pid_task` 后缺外层 RCU/task 引用的生命周期风险 | 不热改；仅打印名称/状态，背景应用控制使用缓存 comm；不能替换成 worker 的 TGID |
++| `platform/mtk_platform_common/mtk_platform_qinspect_recovery.c:522-535` | CPU queue ioctl（core `:1826-1840`）直接在用户 namespace 调用，确认编号域错；决定 zombie/dead/frozen 是否跳过恢复。KCPU worker 调用则编号域相符 | 不热改；控制路径高风险，必须按目标 context 身份修复，不能用 current 代替 |
++| `platform/mtk_platform_common/mtk_platform_debug.c:2107-2122` | 扩展发现；继承调用者 namespace，控制 CPU queue dump 是否跳过 | 不热改；`csf.lock` 消费式解锁契约必须保留。RCU 原来覆盖 task 读取 |
++| `platform/mtk_platform_common/mtk_platform_memtrack.c:126` | worker 路径编号域相符，但 osvelte `lowmem_dbg` 同步 proc read 可在读者 namespace 执行，存在错名风险 | 不热改；现有 RCU 正确，但裸 comm 与 PID 重用仍需审查 |
++| `device/mali_kbase_device.c:220` | OOM notifier 同步继承分配者 namespace，原字段为创建线程 TID；条件编号域错。MT6989 OOT `OOM_LOG_REDUCE=y` 时 lookup 被编译掉 | 不热改；保留 PIDTYPE_PID，不能直接换 leader task。原 `pid_task(NULL)` 与条件 comm、`put_pid(NULL)` 都安全，不是假定空指针崩溃 |
++| `platform/mtk_platform_common/mtk_platform_debug_dump_as_status.c:39` | 条件显示 lookup；对象未列入该平台 Kbuild，未找到调用方 | 不热改；持 hwaccess spinlock 并保留 AS ctx 引用。6.1 IRQ/preemption-disabled 区域有隐式 RCU 保证，不能仅凭没写 rcu_read_lock 就断言 UAF |
++
++独立恢复路径仍有错误，因此本交付不能称为“所有 PID Namespace GPU 故障恢复均已修复”。普通 context 创建是本 LKM 的范围；未经验证的危险补丁不扩散到其余点。
++
++## 为什么不直接在所有地方用 kctx->task
++
++`kctx->task` 引用避免 task_struct 被释放，但**不保证它始终是线程组当前 leader，也不阻止数值 PID 重用**。非 leader `exec()` 的 `fs/exec.c:1090-1162` 使用 `exchange_tids/transfer_pid` 更换 leader，旧 task 可以保留引用但处于 EXIT_DEAD。恢复决策直接读旧 task 会改变行为。需要 leader 时应通过保存 task 的 TGID pid identity 在 RCU 下解析，或在 context 生命周期保存适当的 `struct pid`；这需要源码级设计和配置匹配，不能在未确认 GPU 结构布局时用 LKM 猜偏移。
++
++任务名建议 `get_task_comm`，避免并发修改 comm 的读取；它的 task_lock 是原子上下文可用的自旋锁，但必须检查与已有 hwaccess/CSF 锁序，不能不经审计全局替换。
++
++## memtrack 的外部 PID 参数
++
++`mtk_platform_memtrack.c:181-207` 的 `kctx->tgid == pid` 要求 **init namespace TGID**。不能全部 reinterpret 成 vpid：
++
++- OPlus `vendor/oplus/kernel/mm/mm_osvelte/proc-memstat.c:140-141,280-317` 批量枚举 process leader 并传 `p->pid`，与 Mali 全局编号一致。
++- 同文件 `:216-240` 的单 PID ioctl 先 `find_task_by_vpid(pid)`，却把原输入 integer 继续传入 `__proc_mtrack_memstat`，经 `sys-memstat.c:77-84` 原样送到 Mali。这是另一个确认存在的接口域不一致；子 namespace 中 GPU 统计可能为零或错归属，条件为 osvelte/endpoint/flags 启用。
++- 正确修复位置是单 PID ioctl 在解析得到 task 后传其全局 TGID，不能改 Mali 比较规则破坏 bulk 调用。本 LKM 不碰该外部模块。
++- `lowmem-dbg.c:589-595,630` 同步 proc read 和 `:540-546` work item 都能触发 dump；不能只按 worker 作无风险判断。
++- 回调只返回首个 context 而不是所有同 TGID context 总和，是独立统计限制，不属于此次编号修正。
++
++## 对外 PID 与其他分类
++
++- **已正确**：process rbtree `context.c:51-126,271-290` 使用全局 TGID，`kctx_list_lock` 保护；不转为虚拟编号，否则跨 namespace 冲突。
++- **已正确**：CSF/AS scheduler 通过 queue/group/kctx 指针、AS 数组与引用选择上下文；MMU page/bus fault worker 和 tiler OOM 使用已保留 context，不根据日志 PID 重新找进程。priority policy 传 current task 指针。process_mm 使用 mmgrab 和指针归属检查。
++- **下游影响**：mem_pool `:74-86` 对 kernel worker 分配检查保存 page_owner 的退出/致命信号；使用 context 的 task 引用而不重新按整数查询。修复 context 初始化同时避免错误 owner 造成的分配取消。
++- **仅显示/追踪**：debugfs 的全局 `tgid_context-id` 目录、CSF worker 名称、MMU fault 日志、timeline、trace_gpu_mem、ktrace 的当前 TID。不改这些编号。
++- **条件接口问题**：core `:1763-1794` 的用户 `fence_wait->pid` 原样送入按 global TGID 选择的 platform debug `:2251-2267`；UAPI 仅写 Process ID。用户传 vpid 时会选错或选不到 dump context。不改变正常执行归属，本 LKM 不改。
++- **条件 TID/TGID 问题**：MMU CSF `:219,737-738` 的 by-setting debug 使用 `kctx->pid`，而具体 group dump 按 TGID 匹配；非 leader 创建时可丢诊断，独立于 Namespace。
++- **未激活**：GED fence debug 旧 callback 在 `mtk_platform_debug.c:2515-2533` 初始化/终止显式置 NULL；未找到活动 `kctx->tgid → GED` 任务控制路径。memory/cache aggregate hook 不带 PID。
++- **独立生命周期风险**：debug dump `:2257-2268` 选到 kctx 后释放列表锁再取 csf.lock，通用外部 context 路径可能缺 lifetime reference；memtrack `:120-151` 解列表锁后使用 kctx_max，同样有条件 UAF 风险。没有把这些改成未经验证的 LKM 写指针。
++- **独立 PID 重用**：context 通过继承/传递 FD 活得比创建进程久时，全局 TGID 重用可能让 rbtree 统计合并，数值 lookup 也可能找到新进程。task 引用不阻止 IDR 中的 PID 号码回收。不是 vpid 化能解决。
++
++## 风险与检查结果
++
++| 项目 | 实际结果 |
++|---|---|
++| 本地 `make test` | BL 正负边界、严格 PLT 编码、TGID/非 leader TID 拒绝、observe/mismatch/无效 PID 通过 |
++| ARM64 Kbuild | 本地 6.1.115 prepared ABI-port 环境 CC/MODPOST/LD 成功；BTF 因缺 vmlinux 跳过 |
++| 输入配置 | 保存的目标 PID_NS=n、FUNCTION_TRACER=n，与当前复现场景不匹配；构建 wrapper 默认拒绝，显式 build-test 才允许 |
++| 导入 CRC | `verify_ko.py` 对给定 Module.symvers 验证 23 个导入/24 个版本项，包括 module_layout；不代表在线设备 ABI |
++| 静态检查 | shell `sh -n` 通过；checkpatch strict：0 errors、1 warning（刻意锁定 6.1.115）、3 checks（共享头用户态分支的标准整数类型），退出 1，未声称无警告 |
++| 实际函数抽取烟测 | shared probe 修正前失败、修正后通过；实际 handler 在共享时不改 W0/PC，实际 activation helper 拒绝共享与全局 disarm 模型。内核 primitive 使用模型，不能替代活体 Kprobe 测试 |
++| ioctl probe | 宿主编译成功；`/dev/null` 的 leader/nonleader 错误路径均正确返回 ENOTTY；非 GPU 成功路径证据 |
++| 实际 GPU ioctl/Vulkan、Kprobe 加载/卸载、RCU/恢复压力 | 未运行，无在线物理设备 |
++| ASan/UBSan 宿主测试 | 链接器缺 libasan/libubsan，未完成；普通 -Werror 行为测试运行通过 |
++
++调用点扫描只验证目标函数/调用机器码和参数不变量，**不证明整个出厂二进制等同于公开源码**；模块必须先 observe 并核对实际调用点和计数。符号/指令形态不匹配必须修分析而不是绕过门禁。
++
++## 独立审查与裁决
++
++- 修复 Important 1：Kprobes 同址注册会聚合且复制旧 opcode，不能靠 opcode 相同排除冲突。添加安装前/后聚合检查和运行中 `conflicts` 保护。仍无法通过公共 API 排他锁住地址，部署必须禁止并发第三方插桩；违反时不承诺恢复原控制流，代价是 workaround 停止或其他 handler 自身造成风险。
++- 修复 Important 2：`enable_kprobe` 成功不等于全局开启。enable 后检查本地 disabled；改名 `locally_enabled`，preflight 只读检查全局开关，要求实际 hits/rewritten 增量。管理员全局 disarm 后修复暂停，不擅自 override。
++- 审查未裁定的整机 ABI、设备 ioctl/Vulkan、广泛恢复路径，保留为未验证/未修复，不以本地测试替代。
++- kallsyms 范围是 next-symbol 区间不是 ELF `st_size`；保留精确符号/唯一 BL/运行时参数门并明确限制，不声称拿到了出厂 ELF 函数边界。
++
++## v1.1 NULL-file KCPU dump mitigation
++
++用户报告 v1.0 在其设备正常使用 GPU，随后提交 Fence timeout 后 `kbasep_csf_sync_kcpu_dump_locked+0x854` 的 `BRK #0x5512`。日志中的累计长度 305、数组 256、剩余 -49 与 `csf/mali_kbase_csf_sync_debugfs.c:195-208,323-335,364-376,438` 的非饱和 snprintf 累加相符。后续本地 Clang bounds trap 实验也产生相同 BRK 编码。此前“与 PID 修复完全无关”的措辞过强：日志证明直接 trap 在 dump，不在 PID probe；**不能单凭此排除上游 Fence timeout 与 Namespace 工作负载的关联**，也不能断言 trap 前已经发生物理栈覆盖。
++
++用户已批准的 LKM 止崩方案只覆盖 `kbasep_csf_sync_kcpu_dump_locked(kctx, NULL)`：在准确入口跳回原始 LR，返回 0，不执行该 callee 的 PAC/SCS、栈帧、锁或数据访问。该 callee 的 `kcpu_queues.lock` 由 caller 在 `mali_kbase_csf_kcpu.c:2268-2270` 持有和解锁；跳过后原有 PID 诊断、reset/recovery 条件继续。非 NULL 的 debugfs caller 正常执行，因此相同 buffer 缺陷在该路径仍然存在。
++
++实现安全约束：`dump_guard=0` 缺省不注册新 probe；启用时要求正确 module-qualified symbol、offset 0、ON_FUNC_ENTRY、已知 PACIASP/dynamic-SCS push 加合法 SP 分配的 prologue。BTI kernel 配置拒绝；未知入口、共享探针或失败均回滚整个模块安装。不改 SP、X18、X29、X30，不调用原厂代码、不读 kctx、无新增引用。不把 guard 宣称为真正修复 snprintf 或 GPU stall。
++
++全局 disarm、nested Kprobe 漏命中、第三方插桩或模块卸载导致保护不能可靠执行；计数器明确暴露这些边界。同址 probe 运行中变化不能通过公共 API 原子排他，应禁止并发插桩。后续未修复的原厂诊断 PID/RCU 风险仍在，不能承诺所有 Fence timeout 不会以其他原因崩溃。
++
++### v1.1 验证与独立审查结果
++
++- 新 `make test` 覆盖 NULL/非 NULL、关闭/共享、PC/LR 不匹配、PAC/SCS 入口合法性、负向 prologue，以及完整寄存器快照（仅 X0/PC 允许变化）；通过。
++- 抽取实际 `dump_guard_pre` 的临时宿主烟测验证返回 1/0、计数、SP/SCS/FP/LR/PSTATE 保持；抽取实际 register/enable/unregister 函数的模型烟测验证 PAC/SCS 成功、符号/入口/opcode/读指令/共享/全局 disarm/enable 错误路径只注销一次。模型 primitive 不能替代实际 Kprobe。
++- ARM64 CC/MODPOST/LD 通过；BTF 仍因无 vmlinux 跳过。导入仍为 23 个、24 项 CRC 与原目标 symvers 一致；新 guard 没增加 GPU 私有符号依赖。反汇编确认 handler 在保存的 pt_regs 中只存 X0 与 PC。
++- checkpatch：新 guard 头与测试 0 errors/warnings/checks；主文件 0 errors，保留原版本锁定的 1 warning。shell syntax 和 diff whitespace 检查通过。
++- 独立审查未发现额外静态实现问题，但结论 **Mergeable: no**，唯一 Important 是真实目标的注册/ABI/NULL-file 返回集成未验证。裁决：该问题不标为已解决；只交付手动受控测试版，禁止自动加载、强制加载或为验证主动制造 GPU timeout。设备验证前不称为已证明稳定的止崩方案。
++
++未覆盖风险包括非 NULL debugfs 的原越界和 KCPU 后续原 PID/RCU 诊断，仍按前文保留。用户之前的 PID-only 设备成功报告不替代新 guard 的验证。
+diff --git a/mali-pidns-r44p1/README.md b/mali-pidns-r44p1/README.md
+new file mode 100644
+index 0000000..7ccae00
+--- /dev/null
++++ b/mali-pidns-r44p1/README.md
+@@ -0,0 +1,176 @@
++# MT6989 Mali r44p1 PID Namespace 与 KCPU dump 辅助 LKM
++
++**不替换原厂 Mali 模块。** `mali_pidns.c` 对 context 创建中的一条已验证调用打 Kprobe，修复全局 TGID 被当作当前 PID Namespace 编号查找的问题。不会改 `kctx->pid/tgid`，不会复制私有 `kbase_context`，不会接管 GPU scheduler、MMU 或恢复流程。
++
++v1.1 新增可选 `dump_guard=1`：在准确的 `kbasep_csf_sync_kcpu_dump_locked` 入口对 `file == NULL` 的 dmesg 转储直接返回 0，避免已报告的 256 字节拼接越界。**这是止崩 mitigation，不是 Fence hang 或缓冲区实现的根治。** 不修改 Fence、GPU 队列、超时阈值或后续 recovery/reset。
++
++**设备证据：用户报告原 v1.0 PID 修复正常工作；随后报告 Fence timeout 的原厂 KCPU dump 内 `BRK #0x5512` 崩溃。新 v1.1 dump guard 仅完成本地编译/行为检查，尚未由用户在设备验证。** 本地保存构建配置仍为 `CONFIG_PID_NS=n`，不能从前版成功外推新 guard 的硬件安全或其他内核的 ABI；禁止强制加载。需保留准确运行内核的配置、生成头文件、编译器和 `Module.symvers`，vermagic 相同不足以证明 ABI 一致。
++
++## 文件
++
++| 文件 | 用途 |
++|---|---|
++| `mali_pidns.c` | 调用点发现、验证、Kprobe 和只读计数器 |
++| `pidns_logic.h` | 严格 AArch64 BL/PLT 解码和 TGID 参数变换 |
++| `tests/logic_test.c` | 解码边界、错误机器码、PID/TGID 与 observe 模式行为测试 |
++| `dump_guard_logic.h` / `tests/dump_guard_test.c` | PAC/SCS 入口校验、NULL-file 返回与 SP/X18/FP/LR 保持行为测试 |
++| `tools/build.sh` | 显式匹配构建环境；默认拒绝 PID_NS=n 配置 |
++| `tools/verify_ko.py` | 对给定目标 symvers 检查未定义符号和全部导入 CRC |
++| `tools/preflight.sh` | 设备只读检查，不加载模块、不修改 tracing |
++| `tools/ioctl_probe.c` | CSF 1.21 VERSION_CHECK/SET_FLAGS，支持非主线程创建 |
++| `AUDIT.md` | 全 r44p1 审计、覆盖边界、剩余风险 |
++
++## 为什么这样修
++
++原代码先保存 init namespace 中的 `current->tgid`，再调用按当前 namespace 查找的 `find_get_pid(kctx->tgid)`。子 namespace 中会找不到 task，或者碰撞到另一个 task。`-ESRCH → NULL → -ENOMEM` 是误导性的错误传播。
++
++LKM 在 `kbase_context_common_init` 中找到唯一 `BL find_get_pid`，在该调用之前只把 W0 改为 `__task_pid_nr_ns(current, PIDTYPE_TGID, NULL)`。原调用随后照常执行，取得带引用的正确 `struct pid`；原 `pid_task/get_task_struct/put_pid`、mmgrab、错误回滚和 teardown 不变。非 leader 线程使用 TGID，绝不替换成 TID。初始 namespace 中两个编号相同，不改寄存器。
++
++这与源码首选修复目的相同，但**不是**全驱动 PID Namespace 修复；其余 lookup 不能用当前任务的虚拟 TGID 代替目标 context 的 TGID，详见审计报告。
++
++## 调用点与安全门
++
++- 默认匹配 `mali_kbase_mt6989_r44:kbase_context_common_init`；从设备 `/proc/kallsyms` 确认实际模块名。内建驱动传 `driver=`。
++- 只接受精确符号名、模块归属和有界 kallsyms 区间，扫描上限 16 KiB；该区间不是 ELF `st_size` 保证，可能包含对齐填充。
++- 只接受 AArch64 BL 直接指向 `find_get_pid`，或者 Linux 6.1 标准三指令 module PLT：`ADRP x16; ADD x16,x16,#imm12; BR x16`。不猜偏移；内联、LTO clone、未知 veneer、符号裁剪、多个/零个候选均拒绝。
++- 注册 disabled callsite probe，复核实际地址和保存的原 opcode，再 enable。运行中 W0 必须等于当前进程全局 TGID，否则不改并累计 `mismatches`。
++- 安装时已聚合/共享的 callsite probe 拒绝；运行中发现聚合则停止修正并累计 `conflicts`。**禁止同时在该调用点添加 Kprobe、perf probe、BPF kprobe 或其他修改寄存器的插桩。** 无公开 API 可原子独占该地址；不能保证恶意或违规并发新增探针时的控制流，检测后停止测试并卸载。
++- `locally_enabled` 只表示本 probe 的本地 flags，不代表全局启用或实际命中。全局 disarm 会暂停修复；检查 `/sys/kernel/debug/kprobes/enabled`（若可读）并用 ioctl 前后 hits 增量证明运行。模块不自动修改全局开关。
++- PID probe handler 无分配、无阻塞锁、无 GPU 私有指针；RCU 在内核 helper 内部处理，不修改 PC/LR/返回值。可选 dump guard 则在验证的未执行 prologue 入口设置 X0=0、PC=原始 X30 并返回 1，使 Kprobes 不执行该入口指令；SP、X18、X29、X30 均不变。
++- 仅由 Kprobes 内核框架管理 breakpoint 与原始 BL 模拟；**不直接写只读代码、不改 RWX、不用 `/dev/kmem` 或停用 CFI**。不需要 CONFIG_LIVEPATCH，也不依赖 Ftrace。
++- 所有 handler 在 `unregister_kprobe` 同步完成后才能卸载。GPU 模块卸载时 Kprobes 标记 probe GONE；不自动跟踪模块重载，必须卸载/重载辅助 LKM。禁止 force unload。
++- observe 也会安装 breakpoint，不是零风险。首次测试需可恢复设备、空闲 GPU 和可用重启手段；不在日常使用中的 GPU 上冒险。
++
++## 构建
++
++准备的 `KDIR` 必须是**运行内核的准确构建输出**，含 `.config`、生成头文件和真实 `Module.symvers`；模块签名要求也必须满足。
++
++```sh
++cd /home/neurax/ohmylkm/mali-pidns-r44p1
++make test
++KDIR=/path/to/exact/kernel/out \
++TOOLCHAIN_BIN=/path/to/matching/clang/bin \
++./tools/build.sh
++python3 tools/verify_ko.py mali_pidns.ko /path/to/exact/Module.symvers \
++  --llvm-bin /path/to/matching/clang/bin
++modinfo mali_pidns.ko
++```
++
++本机已有环境的**非部署编译检查**，可复现命令：
++
++```sh
++W=/home/neurax/ohmylkm/nftables-mt6989/work
++KDIR="$W/build-abi-port" TOOLCHAIN_BIN="$W/toolchain/bin" HOST_TOOLS="$W/host" \
++ALLOW_NO_PID_NS_BUILD_TEST=1 ./tools/build.sh \
++  "HOSTCC=gcc -std=gnu11 -isystem $W/host-compat/usr/include -I$W/host/usr/include"
++```
++
++该配置的 `PID_NS=n`、`FUNCTION_TRACER=n` 与用户报告的当前内核不同；即使 CRC 检查通过，也不能把这个文件当作已经验证可加载。不要启用 ignore-modversions/ignore-vermagic，不要伪造 CRC，不要对原 `.ko` 改 vermagic。
++
++## 手动加载与回滚
++
++**先准备匹配内核重编译的 `.ko`。以下只在你自己的可恢复测试机执行，不提供自动启动脚本。**
++
++```sh
++# Android root shell
++sh /data/local/tmp/preflight.sh
++# 从输出读取实际模块名，例：mali_kbase_mt6989_r44
++insmod /data/local/tmp/mali_pidns.ko driver=mali_kbase_mt6989_r44 apply=0
++dmesg | tail -n 40
++cat /sys/module/mali_pidns/parameters/locally_enabled
++cat /sys/module/mali_pidns/parameters/hits
++cat /sys/module/mali_pidns/parameters/namespace_hits
++cat /sys/module/mali_pidns/parameters/mismatches
++cat /sys/module/mali_pidns/parameters/conflicts
++cat /sys/module/mali_pidns/parameters/nmissed
++```
++
++observe 下跑一次普通及 PID namespace ioctl probe。需要 `locally_enabled=1`、`mismatches=0`、`conflicts=0`、`nmissed=0`，且 probe 前后 `hits` 确实增加；子 namespace 的 `namespace_hits` 应增加，`rewritten` 应为 0。若可读，全局 `kprobes/enabled` 也必须为 1。observe 不会修复失败。若 `insmod` 拒绝、计数不增或异常计数非零，保留 dmesg，停止，不传猜测偏移。apply 模式也必须重新观察 hits/rewritten 增量，不能仅凭本地 flags 判断生效。
++
++```sh
++rmmod mali_pidns
++# GPU 空闲时显式开启修复
++insmod /data/local/tmp/mali_pidns.ko driver=mali_kbase_mt6989_r44 apply=1
++# 重跑验收，然后查看 rewritten 和错误日志
++cat /sys/module/mali_pidns/parameters/rewritten
++# 回滚：停止测试任务后移除辅助模块；不卸载原厂 GPU
++rmmod mali_pidns
++```
++
++卸载只停止今后参数修正，不反向修改已经正确创建的 context；其原有引用仍由原驱动正常释放。加载前创建且缓存了错误 task 的旧 context 不会被追修，测试必须重新打开 `/dev/mali0`。
++
++## v1.1：Fence timeout 的 KCPU dump 止崩保护
++
++用户日志显示 `kbasep_csf_sync_kcpu_dump_locked+0x854` 中 `BRK #0x5512`，与 256 字节数组累计长度 305、剩余 -49 的源码缺陷相符。`csf/mali_kbase_csf_kcpu.c:2268-2270` 先取 `kcpu_queues.lock`，调用该函数时传 NULL，返回后由 caller 解锁，再继续原 PID 诊断、条件 GPU reset/跨队列 recovery。被跳过的 callee 不承担 caller 锁的释放。
++
++本保护不全局 hook snprintf/vsnprintf、不复制 kbase 私有结构、不写 text。入口仅允许 PACIASP 或 kernel dynamic-SCS push，加已知合法的栈分配指令；符号必须为准确 offset 0、正确模块、Kprobe 标记函数入口，BTI kernel 配置拒绝。在入口指令执行前返回，所以没有 PAC 需要认证、也没有 SCS push 或 SP 需要回滚。未知入口/共享 probe/注册失败时拒绝加载整个新模块，不保留半套活动探针。
++
++```sh
++# 停止测试负载后，在 Android root shell 中替换辅助模块；不要卸载原厂 Mali
++rmmod mali_pidns
++insmod /data/local/tmp/mali_pidns-v1.1-dump-guard.ko \
++  driver=mali_kbase_mt6989_r44 apply=1 dump_guard=1
++dmesg | tail -n 60
++for p in apply dump_guard locally_enabled dump_locally_enabled dump_hits dump_skipped dump_conflicts dump_invalid dump_nmissed; do
++  printf '%s=' "$p"
++  cat "/sys/module/mali_pidns/parameters/$p"
++done
++```
++
++`dump_guard=0` 是缺省，行为与原 PID-only 版本一致；`apply=0 dump_guard=1` 只启用 dump 保护而不修正 PID 参数，但现有 context 初始化调用点仍须通过校验。两个本地 enabled 状态不代表全局 Kprobes 开启。
++
++| 参数/计数 | 含义 |
++|---|---|
++| `dump_hits` | dump 函数入口命中总数（包括非 NULL file） |
++| `dump_skipped` | 成功跳过的 NULL-file dump 次数 |
++| `dump_conflicts` | 发现共享/聚合 probe，不再重定向 |
++| `dump_invalid` | PC 或原始 LR 不符合入口返回不变量，不重定向 |
++| `dump_locally_enabled` / `dump_nmissed` | 本 probe flags 状态／漏命中数；不能替代实际命中证明 |
++
++**限制与测试：**
++
++- 非 NULL 的 debugfs `sync` dump 仍运行原代码，**也仍有同类越界缺陷**。保留不是修好；不要主动读取它来做压力测试。
++- Fence 仍可能超时、GPU 仍可能 reset。保护只跳过一段详细诊断文本；后续原厂 PID/RCU 诊断与 recovery 风险未修改，不能承诺所有超时场景都不崩。
++- 全局 disarm、同址插桩、nested Kprobe 漏命中、原厂 GPU 模块卸载都会让保护失效。`dump_conflicts/dump_invalid/dump_nmissed` 非零时停止测试；禁止 force load/unload、禁止同址其他插桩。
++- 不主动注入 Fence hang。先完成普通 Android/chroot/Namespace ioctl 与 Vulkan 回归；若原工作负载自然再出现 timeout，`dump_skipped` 应增加且该次不再进入受保护 dump。没有出现 timeout 时，零计数不能证明止崩路径已覆盖。
++- 回滚：`rmmod mali_pidns`，再按原命令加载保留的 `mali_pidns-v1.0.ko`。默认不做开机自动加载或 Magisk 打包。
++
++## 设备回归
++
++在 Fedora AArch64 rootfs 内编译：
++
++```sh
++cc -O2 -Wall -Wextra -pthread ioctl_probe.c -o /usr/local/bin/mali-ioctl-probe
++```
++
++沿用已验证的 HAL/libhybris 环境变量、设备 bind mount 和权限，不通过修改 SELinux/memlock 混淆结果。`ROOTFS` 换成同一套 rootfs；`unshare` 使用 Fedora/util-linux 的版本。Android 宿主 Vulkan 测试使用现有可用应用/工具，不强行套 Fedora 命令。
++
++```sh
++chroot "$ROOTFS" /usr/local/bin/mali-ioctl-probe
++chroot "$ROOTFS" unshare --ipc /usr/local/bin/mali-ioctl-probe
++chroot "$ROOTFS" unshare --pid --fork /usr/local/bin/mali-ioctl-probe
++chroot "$ROOTFS" unshare --pid --fork --mount-proc /usr/local/bin/mali-ioctl-probe
++# 非主线程：仍应绑定进程 leader，而不是执行线程 TID
++chroot "$ROOTFS" unshare --pid --fork --mount-proc /usr/local/bin/mali-ioctl-probe --thread
++```
++
++| 场景 | ioctl 目标 | Vulkan 目标 |
++|---|---|---|
++| 普通 Android 原生进程 | SET_FLAGS=0 | 原生 GPU 工作正常 |
++| 普通 chroot | SET_FLAGS=0 | 原厂 Mali 设备 |
++| unshare --ipc | SET_FLAGS=0 | 原厂 Mali 设备 |
++| unshare --pid --fork | SET_FLAGS=0 | 原厂 Mali 设备 |
++| unshare --pid --fork --mount-proc | SET_FLAGS=0 | 原厂 Mali 设备 |
++| DroidSpaces 独立 PID Namespace | SET_FLAGS=0 | 原厂 Mali 设备 |
++
++在各 Fedora/DroidSpaces 场景中再执行现有 `vulkaninfo --summary`，核对：
++
++```text
++KBASE_IOCTL_SET_FLAGS(create_flags=0) = 0
++deviceName = Mali-G720-Immortalis MC12
++driverID = DRIVER_ID_ARM_PROPRIETARY
++```
++
++其后执行有界的顺序 100 次 ioctl open/create/close、两个 namespace 并发创建、`--thread` 和正常进程退出。观察 `mismatches/nmissed` 始终为 0；GPU 使用页在任务结束并空闲后应回到稳定基线，不能要求共享池瞬间归零。持续检查 dmesg 的 UAF、refcount、RCU stall、lockdep、GPU reset/MMU fault 等异常，并做一次卸载后普通 Android/chroot 回归。
++
++**不在生产设备主动制造 OOM、Fence hang、MMU fault、冻结恢复或强杀 GPU worker。** v1.1 只可选跳过一条 NULL-file KCPU 诊断 dump；这些故障的产生、调度和恢复逻辑均未修复。其余审计发现仍需专用故障注入环境验证。
+diff --git a/mali-pidns-r44p1/tests/logic_test.c b/mali-pidns-r44p1/tests/logic_test.c
+new file mode 100644
+index 0000000..5227626
+--- /dev/null
++++ b/mali-pidns-r44p1/tests/logic_test.c
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include "../pidns_logic.h"
++
++static uint32_t bl(uint64_t pc, uint64_t target)
++{
++	return 0x94000000U | (((target - pc) >> 2) & 0x03ffffffU);
++}
++
++static void test_branch(void)
++{
++	uint64_t target = 0;
++
++	assert(mali_decode_bl(bl(0x1000, 0x2000), 0x1000, &target));
++	assert(target == 0x2000);
++	assert(mali_decode_bl(bl(0x2000, 0x1000), 0x2000, &target));
++	assert(target == 0x1000);
++	assert(mali_decode_bl(0x95ffffff, 0x10000000, &target));
++	assert(target == 0x17fffffc);
++	assert(mali_decode_bl(0x96000000, 0x10000000, &target));
++	assert(target == 0x08000000);
++	assert(!mali_decode_bl(0x14000001, 0x1000, &target));
++	assert(!mali_decode_bl(0xd63f0200, 0x1000, &target));
++}
++
++static void test_plt(void)
++{
++	uint64_t target = 0;
++
++	/* ADRP x16, pc page; ADD x16, x16, #0xabc; BR x16. */
++	assert(mali_decode_plt(0x90000010, 0x912af210, 0xd61f0200,
++			       0x12345000, &target));
++	assert(target == 0x12345abc);
++	/* ADRP x16, pc page - 4K. */
++	assert(mali_decode_plt(0xf0fffff0, 0x91000210, 0xd61f0200,
++			       0x12345000, &target));
++	assert(target == 0x12344000);
++	assert(!mali_decode_plt(0x90000011, 0x912af210, 0xd61f0200,
++				0x12345000, &target));
++	assert(!mali_decode_plt(0x90000010, 0x912af211, 0xd61f0200,
++				0x12345000, &target));
++	assert(!mali_decode_plt(0x90000010, 0x916af210, 0xd61f0200,
++				0x12345000, &target));
++	assert(!mali_decode_plt(0x90000010, 0x912af210, 0xd63f0200,
++				0x12345000, &target));
++}
++
++static void test_pid_transform(void)
++{
++	/* Only the argument changes; the stored global identity is not touched. */
++	assert(mali_pid_argument(42000, 42000, 1, 1) == 1);
++	assert(mali_pid_argument(42000, 42000, 37, 1) == 37);
++	assert(mali_pid_argument(42000, 42000, 42000, 1) == 42000);
++	assert(mali_pid_argument(42001, 42000, 37, 1) == 42001);
++	assert(mali_pid_argument(42000, 42000, 37, 0) == 42000);
++	assert(mali_pid_argument(42000, 42000, 0, 1) == 42000);
++	assert(mali_pid_argument(42000, -1, 1, 1) == 42000);
++	/* A non-leader TID must not be accepted in place of the process TGID. */
++	assert(mali_pid_argument(42001, 42000, 1, 1) == 42001);
++}
++
++int main(void)
++{
++	test_branch();
++	test_plt();
++	test_pid_transform();
++	puts("PASS: BL boundaries, strict PLT decoding, TGID transform and dry-run");
++	return 0;
++}
+diff --git a/mali-pidns-r44p1/tests/dump_guard_test.c b/mali-pidns-r44p1/tests/dump_guard_test.c
+new file mode 100644
+index 0000000..7a2ea56
+--- /dev/null
++++ b/mali-pidns-r44p1/tests/dump_guard_test.c
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "../dump_guard_logic.h"
++
++struct registers {
++	mali_u64 x[31];
++	mali_u64 sp, pc;
++};
++
++static void test_return(bool enabled, bool exclusive, mali_u64 file,
++			mali_u64 pc, mali_u64 lr, bool skip)
++{
++	const mali_u64 entry = 0xffffffef51489c5cULL;
++	struct registers regs = { .sp = 0xffffffc00f45bb40ULL, .pc = pc };
++	struct registers expected;
++	unsigned int i;
++
++	for (i = 0; i < 31; i++)
++		regs.x[i] = 0x11110000 + i;
++	regs.x[1] = file;
++	regs.x[30] = lr;
++	expected = regs;
++	if (skip) {
++		expected.x[0] = 0;
++		expected.pc = lr;
++	}
++	assert(mali_dump_guard_redirect(file, enabled, exclusive, entry, lr,
++					&regs.x[0], &regs.pc) == skip);
++	/* SP, SCS X18, FP X29, LR X30 and all unrelated registers stay intact. */
++	assert(!memcmp(&regs, &expected, sizeof(regs)));
++}
++
++static void test_entry(void)
++{
++	assert(mali_dump_entry_supported(0xd503233f, 0xd10683ff));
++	assert(mali_dump_entry_supported(0xd503233f, 0xa9bf7bfd));
++	assert(mali_dump_entry_supported(0xf800865e, 0xa9bf7bfd));
++	assert(!mali_dump_entry_supported(0xd503245f, 0xd10683ff));
++	assert(!mali_dump_entry_supported(0xd503201f, 0xd10683ff));
++	assert(!mali_dump_entry_supported(0xd10683ff, 0xd503233f));
++	assert(!mali_dump_entry_supported(0xd503233f, 0xd10003ff));
++	assert(!mali_dump_entry_supported(0xd503233f, 0xd10023ff));
++	assert(!mali_dump_entry_supported(0xd503233f, 0xa9807bfd));
++	assert(!mali_dump_entry_supported(0xd503233f, 0xa9ff7bfd));
++	assert(!mali_dump_entry_supported(0xd503233f, 0xd65f03c0));
++}
++
++int main(void)
++{
++	const mali_u64 entry = 0xffffffef51489c5cULL;
++	const mali_u64 caller = 0xffffffef51483648ULL;
++
++	test_entry();
++	test_return(true, true, 0, entry, caller, true);
++	test_return(true, true, 0xffffffc00f400000ULL, entry, caller, false);
++	test_return(false, true, 0, entry, caller, false);
++	test_return(true, false, 0, entry, caller, false);
++	test_return(true, true, 0, entry + 4, caller, false);
++	test_return(true, true, 0, entry, 0, false);
++	test_return(true, true, 0, entry, entry, false);
++	test_return(true, true, 0, entry, caller + 1, false);
++	test_return(true, true, 0, entry, 0x1000, false);
++	puts("PASS: validated PAC/SCS entry; NULL-file return; preserved registers and debugfs");
++	return 0;
++}
+diff --git a/mali-pidns-r44p1/tools/build.sh b/mali-pidns-r44p1/tools/build.sh
+new file mode 100755
+index 0000000..beaa63a
+--- /dev/null
++++ b/mali-pidns-r44p1/tools/build.sh
+@@ -0,0 +1,31 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++set -eu
++HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
++: "${KDIR:?Set KDIR to the exact prepared build output for the running kernel}"
++: "${TOOLCHAIN_BIN:?Set TOOLCHAIN_BIN to the matching LLVM toolchain bin directory}"
++export PATH="$TOOLCHAIN_BIN:$PATH"
++if [ -n "${HOST_TOOLS:-}" ]; then
++    export PATH="$HOST_TOOLS/usr/bin:$PATH"
++    export LD_LIBRARY_PATH="$HOST_TOOLS/usr/lib64:${LD_LIBRARY_PATH:-}"
++fi
++JOBS=${JOBS:-2}
++case "$JOBS" in 1|2) ;; *) echo 'JOBS must be 1 or 2' >&2; exit 1 ;; esac
++for input in .config include/generated/autoconf.h include/generated/utsrelease.h Module.symvers; do
++    test -s "$KDIR/$input" || { echo "Missing $KDIR/$input" >&2; exit 1; }
++done
++for option in CONFIG_ARM64 CONFIG_KPROBES CONFIG_KALLSYMS CONFIG_MODULES; do
++    grep -qx "$option=y" "$KDIR/.config" || { echo "$option=y required" >&2; exit 1; }
++done
++if ! grep -qx 'CONFIG_PID_NS=y' "$KDIR/.config"; then
++    if [ "${ALLOW_NO_PID_NS_BUILD_TEST:-0}" != 1 ]; then
++        echo 'PID_NS is disabled. This cannot be the matching namespace-enabled device config.' >&2
++        echo 'For an explicitly non-deployable build check only: ALLOW_NO_PID_NS_BUILD_TEST=1' >&2
++        exit 1
++    fi
++    echo 'WARNING: compilation check only; PID_NS=n configuration is NOT the reproduction kernel.' >&2
++fi
++printf 'Building with kernel release: '
++cat "$KDIR/include/config/kernel.release"
++exec make -C "$KDIR" M="$HERE" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
++    LOCALVERSION= -j"$JOBS" modules "$@"
+diff --git a/mali-pidns-r44p1/tools/preflight.sh b/mali-pidns-r44p1/tools/preflight.sh
+new file mode 100755
+index 0000000..572d087
+--- /dev/null
++++ b/mali-pidns-r44p1/tools/preflight.sh
+@@ -0,0 +1,39 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# Read-only device preflight. Does not load anything or write tracing controls.
++set -eu
++if [ "$(id -u)" != 0 ]; then
++    echo 'Run as root on the Android device.' >&2
++    exit 1
++fi
++uname -a
++printf '\nGPU context-init symbol (use the exact module suffix as driver=):\n'
++if ! awk '$3 == "kbase_context_common_init" { print; found=1 } END { exit !found }' /proc/kallsyms; then
++    echo 'Required symbol absent; no guessed addresses or offsets.' >&2
++    exit 1
++fi
++printf '\nOptional dump guard symbol (required only for dump_guard=1):\n'
++awk '$3 == "kbasep_csf_sync_kcpu_dump_locked" { print }' /proc/kallsyms
++printf '\nExported helper and kprobe symbols:\n'
++awk '$3 == "find_get_pid" || $3 == "__task_pid_nr_ns" || $3 == "register_kprobe" {print}' /proc/kallsyms
++printf '\nRunning kernel config (when exposed):\n'
++if [ -r /proc/config.gz ]; then
++    zcat /proc/config.gz | grep -E 'CONFIG_(PID_NS|KPROBES|KALLSYMS|MODVERSIONS|CFI_CLANG|STRICT_MODULE_RWX|MODULE_SIG_FORCE|FUNCTION_TRACER|LIVEPATCH|ARM64_BTI_KERNEL|SHADOW_CALL_STACK|DYNAMIC_SCS|ARM64_PTR_AUTH_KERNEL)(=| is)'
++else
++    echo '/proc/config.gz unavailable; obtain the exact build config separately.'
++fi
++printf '\nGlobal Kprobes switch (never changed by this script):\n'
++if [ -r /sys/kernel/debug/kprobes/enabled ]; then
++    enabled=$(cat /sys/kernel/debug/kprobes/enabled)
++    printf '%s\n' "$enabled"
++    if [ "$enabled" != 1 ]; then
++        echo 'Kprobes globally disabled; workaround cannot operate.' >&2
++        exit 1
++    fi
++else
++    echo 'Global switch unavailable; require observed hits from a controlled ioctl smoke.'
++fi
++printf '\nModule and Mali device:\n'
++cat /proc/modules
++ls -l /dev/mali0
++printf '\nThis preflight is NOT ABI verification or authorization to force-load.\n'
+diff --git a/mali-pidns-r44p1/tools/verify_ko.py b/mali-pidns-r44p1/tools/verify_ko.py
+new file mode 100755
+index 0000000..05ae078
+--- /dev/null
++++ b/mali-pidns-r44p1/tools/verify_ko.py
+@@ -0,0 +1,55 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Check undefined exports and every imported CRC against exact target symvers."""
++import argparse
++import re
++import subprocess
++from pathlib import Path
++
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("ko", type=Path)
++parser.add_argument("symvers", type=Path)
++parser.add_argument("--llvm-bin", type=Path, required=True)
++args = parser.parse_args()
++
++def run(binary, *params):
++    return subprocess.check_output([str(args.llvm_bin / binary), *map(str, params)], text=True)
++
++exports = {}
++for line in args.symvers.read_text().splitlines():
++    fields = line.split()
++    if len(fields) >= 4:
++        exports[fields[1]] = int(fields[0], 16)
++
++undefined = {line.split()[-1] for line in run("llvm-nm", "-u", args.ko).splitlines()}
++missing = sorted(undefined - exports.keys())
++if missing:
++    raise SystemExit("Unexported imports: " + ", ".join(missing))
++
++# Linux 6.1 ARM64 modversion_info: u64 CRC + char name[56].
++text = run("llvm-readelf", "-x", "__versions", args.ko)
++raw = bytearray()
++for line in text.splitlines():
++    if not re.match(r"^\s*0x[0-9a-f]+\s", line):
++        continue
++    for word in line.split()[1:5]:
++        if re.fullmatch(r"[0-9a-fA-F]{8}", word):
++            raw.extend(bytes.fromhex(word))
++        else:
++            break
++if not raw or len(raw) % 64:
++    raise SystemExit("Missing or unexpected ARM64 __versions layout")
++versions = {}
++for offset in range(0, len(raw), 64):
++    entry = raw[offset:offset + 64]
++    name = entry[8:].split(b"\0", 1)[0].decode("ascii")
++    versions[name] = int.from_bytes(entry[:8], "little")
++for name, crc in versions.items():
++    if exports.get(name) != crc:
++        raise SystemExit(f"CRC mismatch: {name}: module={crc:#x}, target={exports.get(name)}")
++if undefined - versions.keys():
++    raise SystemExit("Imports without CRC: " + ", ".join(sorted(undefined - versions.keys())))
++if "module_layout" not in versions:
++    raise SystemExit("Missing module_layout CRC")
++print(f"PASS: {len(undefined)} exported imports; {len(versions)} CRCs match supplied symvers")
++print("This checks only the supplied symbol table, not a connected device or private type layout.")
+diff --git a/mali-pidns-r44p1/tools/ioctl_probe.c b/mali-pidns-r44p1/tools/ioctl_probe.c
+new file mode 100644
+index 0000000..6083cec
+--- /dev/null
++++ b/mali-pidns-r44p1/tools/ioctl_probe.c
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Minimal r44p1 CSF ABI probe; no GPU jobs, allocations or fault injection. */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++struct version_check {
++	uint16_t major;
++	uint16_t minor;
++};
++struct set_flags {
++	uint32_t create_flags;
++};
++#define VERSION_CHECK _IOWR(0x80, 52, struct version_check)
++#define SET_FLAGS _IOW(0x80, 1, struct set_flags)
++
++static const char *device = "/dev/mali0";
++
++static void *probe(void *unused)
++{
++	struct version_check version = { .major = 1, .minor = 21 };
++	struct set_flags flags = { .create_flags = 0 };
++	int fd, ret, saved;
++
++	(void)unused;
++	printf("tgid=%ld tid=%ld device=%s\n", (long)getpid(),
++	       (long)syscall(SYS_gettid), device);
++	fd = open(device, O_RDWR | O_CLOEXEC);
++	if (fd < 0) {
++		perror("open");
++		return (void *)(uintptr_t)1;
++	}
++	ret = ioctl(fd, VERSION_CHECK, &version);
++	saved = errno;
++	printf("KBASE_IOCTL_VERSION_CHECK = %d version=%u.%u", ret,
++	       version.major, version.minor);
++	if (ret < 0)
++		printf(" errno=%d (%s)", saved, strerror(saved));
++	putchar('\n');
++	if (ret < 0 || version.major != 1) {
++		close(fd);
++		return (void *)(uintptr_t)1;
++	}
++	ret = ioctl(fd, SET_FLAGS, &flags);
++	saved = errno;
++	printf("KBASE_IOCTL_SET_FLAGS(create_flags=0) = %d", ret);
++	if (ret < 0)
++		printf(" errno=%d (%s)", saved, strerror(saved));
++	putchar('\n');
++	close(fd);
++	return (void *)(uintptr_t)(ret < 0);
++}
++
++int main(int argc, char **argv)
++{
++	pthread_t worker;
++	void *result;
++	int ret;
++
++	if (argc > 1 && !strcmp(argv[1], "--thread")) {
++		if (argc > 2)
++			device = argv[2];
++		ret = pthread_create(&worker, NULL, probe, NULL);
++		if (ret) {
++			fprintf(stderr, "pthread_create: %s\n", strerror(ret));
++			return 1;
++		}
++		ret = pthread_join(worker, &result);
++		if (ret) {
++			fprintf(stderr, "pthread_join: %s\n", strerror(ret));
++			return 1;
++		}
++	} else {
++		if (argc > 1)
++			device = argv[1];
++		result = probe(NULL);
++	}
++	return (int)(uintptr_t)result;
++}
