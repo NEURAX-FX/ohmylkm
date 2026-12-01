@@ -9,6 +9,15 @@ Enabling them changes **no** struct layout in core kernel code (unlike
 `NF_TABLES`, which shifted `struct net`), so the sources are built unmodified —
 no patch is required.
 
+One deviation from the pinned snapshot is applied before building:
+`patches/nvmet-buf-wasync.patch` restricts the buffered-I/O `IOCB_NOWAIT`
+fast path in `nvmet_file_execute_rw()` to files that also advertise
+`FMODE_BUF_RASYNC` (reads) / `FMODE_BUF_WASYNC` (writes).  Filesystems that
+set only `FMODE_NOWAIT` (F2FS) previously took the fast path and then failed
+the buffered NOWAIT write inside `generic_write_checks_count()` with
+`-EINVAL`, which surfaced as EIO on the block device; they now use the
+blocking `buffered_io_wq` path.
+
 ## Modules
 
 Eight modules in dependency order (the last three are what the user asked for;

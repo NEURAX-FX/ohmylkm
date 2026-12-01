@@ -1,0 +1,48 @@
+Fix buffered-I/O NOWAIT fast path for filesystems without FMODE_BUF_WASYNC
+
+nvmet_file_execute_rw() gated the IOCB_NOWAIT fast path on FMODE_NOWAIT
+alone.  That flag only promises *some* NOWAIT support; buffered reads
+additionally require FMODE_BUF_RASYNC and buffered writes
+FMODE_BUF_WASYNC.  A filesystem that sets FMODE_NOWAIT but not
+FMODE_BUF_WASYNC (for example F2FS in Linux 6.1) accepts the submit, then
+generic_write_checks_count() rejects the buffered NOWAIT write with
+-EINVAL before the filesystem sees IOCB_NOWAIT.  -EINVAL matches neither
+of the retryable outcomes (-EAGAIN, -EOPNOTSUPP), so nvmet completed the
+request with the error and the block device surfaced it as EIO.
+
+Split the capability test per direction: take the fast path only when the
+file supports NOWAIT *and* the per-direction buffered-async flag; use the
+blocking buffered_io_wq path otherwise.  Direct-I/O namespaces, FUA,
+Flush, Discard and the multi-queue plumbing are untouched.
+
+Reported-by: device test (nvmet + tmpfs OK, nvmet + F2FS sparse write -> EIO)
+Signed-off-by: storage-mt6989 build
+---
+ drivers/nvme/target/io-cmd-file.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+--- a/drivers/nvme/target/io-cmd-file.c
++++ b/drivers/nvme/target/io-cmd-file.c
+@@ -241,7 +241,16 @@
+ 
+ 	if (req->ns->buffered_io) {
+-		if (likely(!req->f.mpool_alloc) &&
+-		    (req->ns->file->f_mode & FMODE_NOWAIT) &&
++		/*
++		 * FMODE_NOWAIT alone does not mean the filesystem accepts
++		 * IOCB_NOWAIT for buffered I/O.  Buffered reads additionally
++		 * require FMODE_BUF_RASYNC and buffered writes FMODE_BUF_WASYNC;
++		 * without them generic_write_checks_count() rejects the write
++		 * with -EINVAL before the filesystem ever sees IOCB_NOWAIT,
++		 * which no fallback can handle.  Fall back to the blocking
++		 * workqueue path for anything the filesystem does not support.
++		 */
++		fmode_t nowait = req->ns->file->f_mode & FMODE_NOWAIT;
++		fmode_t buf_async = (req->cmd->rw.opcode == nvme_cmd_write) ?
++			FMODE_BUF_WASYNC : FMODE_BUF_RASYNC;
++
++		if (likely(!req->f.mpool_alloc) &&
++		    (nowait & buf_async) &&
+ 		    nvmet_file_execute_io(req, IOCB_NOWAIT))
+ 			return;
+ 		nvmet_file_submit_buffered_io(req);

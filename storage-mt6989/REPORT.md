@@ -7,7 +7,7 @@
 | 模块 | 大小 | SHA256 |
 |---|---|---|
 | btrfs.ko | 28,888,040 | `21a56720baff55fe27bbd9ce3399aea50d3f8e876119d4e27bbe6ce050688266` |
-| nvmet.ko | 2,397,976 | `47b83788424adc5397464008b663fdf7b20ac880bb137a57d128d2c91bf2967d` |
+| nvmet.ko | 2,398,032 | `04b83d9c561d17cb0cff6b303af20dc7d1c58251b3e92010388ce2033a321c66` |
 | nvme-loop.ko | 505,928 | `8c3321319348f8c1cf336f0f347417b7787dacf2c8844bbfd2274a4b7ce84614` |
 | nvme-fabrics.ko | 493,296 | `8cd997c4374683222277c292614cc9f98cba2ba9fef2fadb0e18f7dd9693ec65` |
 | raid6_pq.ko | 557,320 | `9d16859bb547480882a0957eb5c358c11cb7854c113f37540d85571a5f96af23` |
@@ -20,9 +20,13 @@ vermagic（全部一致）：`6.1.115-android14-oki-xiaoxiaow SMP preempt mod_un
 ## 来源
 
 - 驱动源码：`nftables-mt6989/work/kernel-abi-port`（上游 OnePlusOSS 固定提交
-  `b1ea2c8ce2ef0f73927a593aa450f88143e3584a`，零修改）。本次对将要编译的全部
-  197 个源文件按 GitHub 固定提交逐 blob 哈希核对：197/197 一致；构建清理后
-  又对受探测影响的目录共 477 个文件重新核对，无缺失、无改动。
+  `b1ea2c8ce2ef0f73927a593aa450f88143e3584a`），含一处有意修改，见
+  `patches/nvmet-buf-wasync.patch`：`nvmet_file_execute_rw()` 的
+  IOCB_NOWAIT 快速路径原先只检查 `FMODE_NOWAIT`，而 F2FS 只设置该标志、
+  不设置 `FMODE_BUF_WASYNC`，缓存写入在 `generic_write_checks_count()`
+  处被以 -EINVAL 拒绝并最终表现为块设备 EIO。现按读写方向分别要求
+  `FMODE_BUF_RASYNC`（读）与 `FMODE_BUF_WASYNC`（写），不满足时走
+  `buffered_io_wq` 阻塞路径；直接 I/O、FUA、Flush、Discard 路径不变。
 - 宿主证据：根目录 `boot.img`（SHA256 `a7eb0490…5132106`）解出的内核与
   `nftables-mt6989/inputs/boot-image/Image`（`7fd80080…0b6c126f`）完全一致；
   根目录 `Module.symvers` 与 `inputs/Module.symvers` 一致；镜像内嵌 IKCONFIG
