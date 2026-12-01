@@ -56,5 +56,7 @@ __pycache__/
 *.o
 *.ko
 *.mod
+hybridswap-zram-mt6989/*.mod.c
+hybridswap-zram-mt6989/modules.order
 *.cmd
 .DS_Store

@@ -18,6 +18,8 @@ inet NAT and software flow offloading, plus Magisk packaging and loader scripts.
 | `nftables-mt6989/tests/` | Regression tests for scripts and generated ELF metadata |
 | `nftables-mt6989/magisk/` | Magisk module source; `post-fs-data.sh` loads the modules |
 | `nftables-mt6989/load.sh` | Manual one-shot loader for adb/root shell |
+| `mali-pidns-r44p1/` | Validated-callsite auxiliary LKM for Mali r44p1 context creation in PID namespaces; no GPU-module replacement (device validation pending) |
+| `hybridswap-zram-mt6989/` | External LKM for the built-in Hybridswap loglevel getter and tagged printk calls |
 
 ## Not included
 
@@ -50,6 +52,73 @@ JOBS=2 ./scripts/build.sh
 
 Kbuild concurrency is deliberately capped at 2 on this project; `JOBS` may be
 `1` or `2` only.
+
+## Hybridswap log suppression
+
+`hyb_zram_quiet.ko` leaves the Oplus zram driver untouched. On this device the
+driver is the loadable `oplus_bsp_hybridswap_zram` module and
+`hybridswap_loglevel` is its local symbol. One ARM64 entry Kprobe makes
+out-of-line calls to that getter return `-1`. Inlined reads and direct `pr_*`
+calls can bypass it, so a second probe returns from `_printk` before insertion
+for the `HYB_ZRAM` / `[HYB_ZRAM]` prefixes and the known Oplus `hybp()` format
+with that exact tag argument. Other messages follow the normal printk path.
+Existing ring records and zram settings are untouched. An inlined sysfs
+`hybridswap_loglevel` read may still display the original value.
+
+Build against the device's exact prepared **ARM64 Linux 6.1.115** kernel output
+and toolchain, including the original `.config`, generated headers, and
+`Module.symvers`. Kprobes, kallsyms, printk, and module unload must be enabled;
+kernel BTI is not supported. The module refuses to load unless both built-in
+entry symbols and their supported instructions validate.
+
+```sh
+export PATH=/path/to/matching/clang/bin:$PATH
+make -C hybridswap-zram-mt6989 KDIR=/path/to/exact/kernel/out test modules
+```
+
+On a recoverable test device, copy the matching `.ko` to `/data/local/tmp/`.
+Use an Android root shell and confirm that **both** symbols below are listed
+without a module suffix before loading. `hybridswap_loglevel` is normally
+`[oplus_bsp_hybridswap_zram]` module text; the driver is a module here.
+
+```sh
+awk '$3 == "hybridswap_loglevel" || $3 == "_printk" { print $2, $3, $4 }' /proc/kallsyms
+insmod /data/local/tmp/hyb_zram_quiet.ko
+p=/sys/module/hyb_zram_quiet/parameters
+for n in loglevel_active printk_active overrides dropped redirect_failures loglevel_missed printk_missed; do
+    printf '%s=' "$n"; cat "$p/$n"
+done
+```
+
+Both `*_active` values must be `1`. The old records already in the ring stay
+until cleared; `dmesg` alone will keep showing that history:
+
+```sh
+dmesg -C                      # clear the ring once, after loading
+```
+
+Verify the live stream rather than the history. Some shells cannot read the
+ring through `dmesg` at all; `/proc/kmsg` works from a root shell and is the
+decisive check. Compare the module loaded against unloaded:
+
+```sh
+rmmod hyb_zram_quiet; timeout 2 head -c 5000000 /proc/kmsg | grep -c HYB_ZRAM
+insmod /data/local/tmp/hyb_zram_quiet.ko; timeout 2 head -c 5000000 /proc/kmsg | grep -c HYB_ZRAM
+```
+
+Measured on MT6989-DS (`6.1.115-android14-oki-xiaoxiaow`): 37263 tagged
+records in 2 s unloaded, 0 loaded, with `overrides` rising about 38k/s and
+`dropped`, `*_missed` and `redirect_failures` at 0. Repeat the workload that
+produced the spam and require no new tagged records plus a rising `overrides`.
+Roll back with `rmmod hyb_zram_quiet`; do not unload the original driver or
+force-load the helper. Reloading `oplus_bsp_hybridswap_zram` marks the getter
+probe gone (`loglevel_active=0`); reload this helper afterwards. A reference
+build or matching `vermagic` is not device validation.
+
+The global `_printk` probe adds a trap to unrelated `_printk` calls too. It is
+limited to the identified vendor formats and paths through `_printk`; nested
+probe hits can be missed, and global Kprobes disarm suspends both hooks. Do not
+combine this module with other instrumentation at either entry.
 
 ## Safety scope
 
