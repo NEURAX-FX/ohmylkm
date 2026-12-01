@@ -51,6 +51,7 @@ nftables-mt6989/reports/flow-*.json
 
 # ---- caches / editor / tooling ---------------------------------------------
 .codegraph/
+.lcm/
 __pycache__/
 *.pyc
 *.o
