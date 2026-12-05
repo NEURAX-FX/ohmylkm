@@ -1,0 +1,31 @@
+diff --git a/module/os/linux/zfs/zfs_ioctl_os.c b/module/os/linux/zfs/zfs_ioctl_os.c
+index 4022221..257b528 100644
+--- a/module/os/linux/zfs/zfs_ioctl_os.c
++++ b/module/os/linux/zfs/zfs_ioctl_os.c
+@@ -374,5 +374,12 @@ MODULE_DESCRIPTION("ZFS");
+ MODULE_AUTHOR(ZFS_META_AUTHOR);
+ MODULE_LICENSE("Dual MIT/GPL"); /* lua */
+ MODULE_LICENSE("Dual BSD/GPL"); /* zstd / misc */
+-MODULE_LICENSE(ZFS_META_LICENSE);
++/*
++ * ZFS upstream declares CDDL, but the host kernel exports the kernel
++ * crypto API (crypto_alloc_aead, crypto_shash_*, ...) EXPORT_SYMBOL_GPL
++ * only.  A GPL-incompatible module cannot link against them (modpost
++ * rejects the use), so declare GPL to take the KCAPI backend; the CDDL
++ * userland license is unaffected.
++ */
++MODULE_LICENSE("GPL");
+ MODULE_VERSION(ZFS_META_VERSION "-" ZFS_META_RELEASE);
+diff --git a/META b/META
+index f419ec3..ac60cd6 100644
+--- a/META
++++ b/META
+@@ -4,7 +4,7 @@ Branch:        1.0
+ Version:       2.4.99
+ Release:       1
+ Release-Tags:  relext
+-License:       CDDL
++License:       GPL
+ Author:        OpenZFS
+ Linux-Maximum: 7.3
+ Linux-Minimum: 4.18

@@ -64,3 +64,4 @@ hybridswap-zram-mt6989/modules.order
 
 # upstream module source clones (build hosts, not project artifacts)
 linux-apfs-rw/
+zfs/
