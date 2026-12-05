@@ -8,15 +8,18 @@ change: `zfs-mt6989-gpl-license.patch` (applied to the clone at
 
 ## Artifacts (`output/`)
 
-| Module | Size | SHA256 |
+| Module | Size (stripped) | SHA256 |
 |---|---|---|
-| spl.ko | 2,711,008 | `fae69b7686155387f2fd522d17ecba24ced1f4a145f29324267b9ba740cec227` |
-| zfs.ko | 72,304,080 | `98c9717d9a94e3c544c693c1d5d0ff92c24c3feed832ac7cb5443803cc08f4f1` |
+| spl.ko | 235,000 | `036a15b720ea480edf27cf3143fef4ed4214a023e6da2fda66f9414c9d5d279f` |
+| zfs.ko | 7,135,360 | `7099eba7745727ae61e4aaaafd7e9afa46c54c90015ce955e4ed05a968c100cb` |
 
 Both vermagic `6.1.115-android14-oki-xiaoxiaow SMP preempt mod_unload
 modversions aarch64`, version `2.4.99-1`. `zfs.ko` depends on `spl.ko` only;
 `spl.ko` has no module dependencies. No `.BTF` sections (host has no
-`vmlinux` ELF, same as the other module sets).
+`vmlinux` ELF, same as the other module sets). Debug sections were removed
+with `llvm-strip --strip-debug` from the toolchain; `.modinfo`,
+`__versions` (modversions CRCs) and all loadable sections are untouched —
+the stripped modules re-pass the full static verification.
 
 ## The license patch
 
@@ -75,7 +78,6 @@ is GPL-compatible):
 ## Limits
 
 Static checks only; nothing was loaded. Loading requires vermagic, modversions
-and the kernel's signature/SELinux policy to match. `zfs.ko` at 72 MB is the
-unstripped debug-info build; strip or `INSTALL_MOD_STRIP=1` if size matters.
-A ZFS pool needs userland (`zfs`, `zpool`, udev rules) which this build does
-not produce — kernel modules only.
+and the kernel's signature/SELinux policy to match. A ZFS pool needs userland
+(`zfs`, `zpool`, udev rules) which this build does not produce — kernel
+modules only.
