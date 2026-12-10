@@ -24,11 +24,15 @@ EXPECTED_MODULES = (
     'nft_redir', 'nft_log', 'nft_fib', 'nft_reject', 'nft_fib_ipv4',
     'nft_reject_ipv4', 'nft_fib_ipv6', 'nft_reject_ipv6', 'nft_fib_inet',
     'nft_reject_inet', 'nf_flow_table', 'nf_flow_table_inet', 'nft_flow_offload',
+    'nf_conntrack_bridge', 'nft_meta_bridge', 'nft_reject_bridge',
+    'nft_tproxy', 'nft_socket',
 )
 EXPECTED_VERMAGIC = '6.1.115-android14-oki-xiaoxiaow SMP preempt mod_unload modversions aarch64'
 REQUIRED_LAYOUTS = ('net', 'module', 'netns_nf', 'netns_ct', 'nf_conn',
                     'nf_conntrack_net', 'nf_ct_ext', 'nf_hook_state', 'nf_hook_ops',
-                    'nf_tcp_net', 'nf_udp_net', 'nf_ip_net')
+                    'nf_tcp_net', 'nf_udp_net', 'nf_ip_net',
+                    'net_bridge_port', 'br_input_skb_cb', 'nf_ct_bridge_info',
+                    'cgroup', 'sock', 'sk_buff')
 FORBIDDEN_NAT_IMPORTS = frozenset(('nf_nat_inet_register_fn', 'nf_nat_inet_unregister_fn'))
 REQUIRED_ABI_CONFIG = {
     'CONFIG_MODVERSIONS': 'y', 'CONFIG_CFI_CLANG': 'y', 'CONFIG_LTO_NONE': 'y',
@@ -36,11 +40,15 @@ REQUIRED_ABI_CONFIG = {
     'CONFIG_MODULE_ALLOW_BTF_MISMATCH': 'y', 'CONFIG_MODULE_SIG_FORCE': 'n',
     'CONFIG_NF_FLOW_TABLE': 'm', 'CONFIG_NF_FLOW_TABLE_INET': 'm',
     'CONFIG_NFT_FLOW_OFFLOAD': 'm', 'CONFIG_NF_FLOW_TABLE_PROCFS': 'n',
+    'CONFIG_NF_TABLES_BRIDGE': 'm', 'CONFIG_NFT_BRIDGE_META': 'm',
+    'CONFIG_NFT_BRIDGE_REJECT': 'm', 'CONFIG_NF_CONNTRACK_BRIDGE': 'm',
+    'CONFIG_NFT_TPROXY': 'm', 'CONFIG_NFT_SOCKET': 'm',
+    'CONFIG_BRIDGE_NETFILTER': 'n',
 }
 HOST_CONFIG_PREFIXES = ('CONFIG_NF_CONNTRACK', 'CONFIG_NF_CT_', 'CONFIG_NF_NAT',
                         'CONFIG_NF_DEFRAG', 'CONFIG_NETFILTER_NETLINK',
                         'CONFIG_NETFILTER_SYNPROXY', 'CONFIG_NET_ACT_CT', 'CONFIG_NF_FLOW_TABLE')
-FLOWTABLE_MODULE_CONFIG = frozenset(('CONFIG_NF_FLOW_TABLE', 'CONFIG_NF_FLOW_TABLE_INET'))
+ALLOWED_MODULE_CONFIG = frozenset(('CONFIG_NF_FLOW_TABLE', 'CONFIG_NF_FLOW_TABLE_INET', 'CONFIG_NF_CONNTRACK_BRIDGE'))
 LICENSES = frozenset(('EXPORT_SYMBOL', 'EXPORT_SYMBOL_GPL'))
 
 
@@ -784,7 +792,7 @@ def verify_tree(root, expectations):
         if current.get('CONFIG_NF_TABLES') != 'm':
             failures.append('build config CONFIG_NF_TABLES must be m')
         for key in original.keys() | current.keys():
-            if key in FLOWTABLE_MODULE_CONFIG and original.get(key, 'n') == 'n' and current.get(key) == 'm':
+            if key in ALLOWED_MODULE_CONFIG and original.get(key, 'n') == 'n' and current.get(key) == 'm':
                 continue
             if key.startswith(HOST_CONFIG_PREFIXES) and original.get(key, 'n') != current.get(key, 'n'):
                 failures.append(f'host configuration drift: {key}: {original.get(key, "n")} -> {current.get(key, "n")}')

@@ -1,5 +1,18 @@
 # ABI report — adapted module set
 
+## Bridge rules and TPROXY extension (current 24-module set)
+
+The current 24-module set adds `CONFIG_NF_TABLES_BRIDGE=m` (in `nf_tables.ko`)
+plus `nf_conntrack_bridge`, `nft_meta_bridge`, `nft_reject_bridge`, `nft_tproxy`,
+and `nft_socket`. None of these options alter host kernel headers (`CONFIG_BRIDGE_NETFILTER`
+remains `n`). All 24 modules pass the static verifier with 586 version records,
+562 strong imports, 82 module exports, and 7/7 host Image KCFI matches (adding
+`nft_tproxy` -> `sock_edemux=0x50ad483a`). Six additional host structs were added
+to the layout probe and match target BTF bit-for-bit: `net_bridge_port=768`,
+`br_input_skb_cb=16`, `nf_ct_bridge_info=24`, `cgroup=1680`, `sock=856`, and
+`sk_buff=248` (18/18 total host layouts PASS). Runtime packet-path behavior on
+the device remains unverified here.
+
 ## Software flow offload extension (current 19-module set)
 
 The earlier sections below document the basic 16-module run. The new set adds

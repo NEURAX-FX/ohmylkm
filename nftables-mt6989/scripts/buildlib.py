@@ -61,7 +61,7 @@ def preserve_host_config(original, modified):
                 'CONFIG_NF_DEFRAG', 'CONFIG_NETFILTER_NETLINK',
                 'CONFIG_NETFILTER_SYNPROXY', 'CONFIG_NET_ACT_CT', 'CONFIG_NF_FLOW_TABLE')
     for key in original.keys() | modified.keys():
-        if (key in ('CONFIG_NF_FLOW_TABLE', 'CONFIG_NF_FLOW_TABLE_INET') and
+        if (key in ('CONFIG_NF_FLOW_TABLE', 'CONFIG_NF_FLOW_TABLE_INET', 'CONFIG_NF_CONNTRACK_BRIDGE') and
                 original.get(key, 'n') == 'n' and modified.get(key, 'n') == 'm'):
             continue
         if key.startswith(prefixes) and original.get(key, 'n') != modified.get(key, 'n'):
@@ -313,7 +313,7 @@ def finalize_artifacts():
     probe = WORK / 'layout-abi-port'
     probe.mkdir(exist_ok=True)
     shutil.copyfile(ROOT / 'scripts/layout-probe.c', probe / 'probe.c')
-    (probe / 'Makefile').write_text('obj-m := probe.o\n')
+    (probe / 'Makefile').write_text('ccflags-y := -I$(srctree)/net/bridge\nobj-m := probe.o\n')
     run('abi-port-layout-probe', make_command(ABI_OUT, 'M=' + str(probe), 'probe.o'), env=environment())
     dependencies = []
     for name in sorted(artifacts):

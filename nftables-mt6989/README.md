@@ -75,7 +75,9 @@ Modules built:
 `nf_tables`, `nft_ct`, `nft_nat`, `nft_chain_nat`, `nft_masq`, `nft_limit`,
 `nft_redir`, `nft_log`, `nft_fib`, `nft_reject`, `nft_fib_ipv4`,
 `nft_reject_ipv4`, `nft_fib_ipv6`, `nft_reject_ipv6`, `nft_fib_inet`,
-`nft_reject_inet`, `nf_flow_table`, `nf_flow_table_inet`, `nft_flow_offload`.
+`nft_reject_inet`, `nf_flow_table`, `nf_flow_table_inet`, `nft_flow_offload`,
+`nf_conntrack_bridge`, `nft_meta_bridge`, `nft_reject_bridge`, `nft_tproxy`,
+`nft_socket`.
 
 ## Software flow offloading
 
@@ -100,6 +102,28 @@ The previous working basic 16-module artifacts were retained locally under
 `output/basic-16/`. The new expression imports a new genuine core export:
 use the new `nf_tables.ko` with it, not the previous core alone. New software
 flow packet-path behavior has not been exercised on the phone by these tools.
+
+## Bridge rules and TPROXY
+
+The 24-module v1.2 build enables `CONFIG_NF_TABLES_BRIDGE=m` inside `nf_tables.ko`
+(registering `NFPROTO_BRIDGE` filter hooks) and adds five modules without new
+source patches or host ABI changes:
+
+- `nf_conntrack_bridge.ko` — native bridge conntrack (`ct` in `table bridge`,
+  replacing ABI-incompatible `CONFIG_BRIDGE_NETFILTER`, which remains disabled)
+- `nft_meta_bridge.ko` — bridge `meta` expression (`ibrname`/`obrname`; VLAN
+  keys `ibrpvid`/`ibrvproto` evaluate to no-match because host
+  `CONFIG_BRIDGE_VLAN_FILTERING=n`)
+- `nft_reject_bridge.ko` — `reject` in `table bridge`
+- `nft_tproxy.ko` — `tproxy` expression for `ip`/`ip6`/`inet` using built-in
+  host `NF_TPROXY_IPV4/6` and `NF_DEFRAG_IPV4/6`
+- `nft_socket.ko` — `socket` expression (`socket transparent 1`, `mark`,
+  `wildcard`, `cgroupv2`) commonly paired with TPROXY divert chains
+
+Because `nf_tables.ko` now compiles `NFPROTO_BRIDGE` support and delegates
+bridge `meta` lookups to `nft_meta_bridge.ko`, keep the 24-module set together
+and do not mix it with earlier `nf_tables.ko` builds (retained locally under
+`output/basic-16/` and `output/flow-offload-19/`).
 
 ## Verification
 
@@ -129,7 +153,7 @@ The flashable module source lives in `magisk/nftables-mt6989/`. It contains:
 
 - `module.prop`
 - `customize.sh`
-- `post-fs-data.sh` — loads 19 modules in dependency order at `post-fs-data`
+- `post-fs-data.sh` — loads 24 modules in dependency order at `post-fs-data`
 - `META-INF/com/google/android/update-binary` — standard Magisk installer hook
 - `system/lib/modules/*.ko` (populate from `output/abi-port/`)
 
@@ -143,7 +167,7 @@ Build the zip after copying the desired modules:
 ```sh
 cp output/abi-port/*.ko magisk/nftables-mt6989/system/lib/modules/
 cd magisk/nftables-mt6989
-zip -r -X ../nftables-mt6989-magisk-v1.1-flow-offload.zip module.prop customize.sh post-fs-data.sh META-INF system
+zip -r -X ../nftables-mt6989-magisk-v1.2-bridge-tproxy.zip module.prop customize.sh post-fs-data.sh META-INF system
 ```
 
 The ZIP is flashable only when Magisk is installed; its standard

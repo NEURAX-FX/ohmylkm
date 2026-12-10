@@ -5,6 +5,10 @@
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_conntrack_extend.h>
 #include <linux/netfilter.h>
+#include <linux/cgroup.h>
+#include <net/sock.h>
+#include <net/netfilter/nf_conntrack_bridge.h>
+#include "br_private.h"
 struct module probe_module;
 struct net probe_net;
 struct netns_nf probe_netns_nf;
@@ -17,3 +21,9 @@ struct nf_hook_ops probe_nf_hook_ops;
 struct nf_tcp_net probe_nf_tcp_net;
 struct nf_udp_net probe_nf_udp_net;
 struct nf_ip_net probe_nf_ip_net;
+struct net_bridge_port probe_net_bridge_port;
+struct br_input_skb_cb probe_br_input_skb_cb;
+struct nf_ct_bridge_info probe_nf_ct_bridge_info;
+struct cgroup probe_cgroup;
+struct sock probe_sock;
+struct sk_buff probe_sk_buff;

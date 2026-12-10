@@ -1,5 +1,17 @@
 # Build report — final bounded native Kbuild
 
+## Current bridge rules and TPROXY extension (24 modules)
+
+Native Kbuild (`JOBS=2`) built all 24 modules exit 0 without additional patches:
+`nf_tables.ko` rebuilt with `CONFIG_NF_TABLES_BRIDGE=m` plus five new modules
+(`nf_conntrack_bridge.ko`, `nft_meta_bridge.ko`, `nft_reject_bridge.ko`,
+`nft_tproxy.ko`, `nft_socket.ko`). `CONFIG_BRIDGE_NETFILTER` stays disabled.
+Final layout probe: `logs/abi-port-layout-probe-4.log`, exit 0. Strict static
+verification passes 24 modules, 18 host layouts, and 7 host KCFI checks; all
+22 regression tests pass. Previous 19-module v1.1 artifacts/trees are retained
+locally under `output/flow-offload-19/` and `work/*-flow-offload-19`. Local
+Magisk v1.2 package loads all 24 modules in dependency order; no rules are added.
+
 ## Current software flow offload extension
 
 The historical 16-module build below is retained as the basic baseline.

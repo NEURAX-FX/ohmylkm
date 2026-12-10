@@ -49,6 +49,10 @@ targets += [(f'net/{family}/netfilter', f'nft_{expr}_{family}')
 targets += [('net/netfilter', 'nft_fib_inet'), ('net/netfilter', 'nft_reject_inet')]
 targets += [('net/netfilter', name) for name in (
     'nf_flow_table', 'nf_flow_table_inet', 'nft_flow_offload')]
+targets += [('net/bridge/netfilter', name) for name in (
+    'nf_conntrack_bridge', 'nft_meta_bridge', 'nft_reject_bridge')]
+targets += [('net/netfilter', name) for name in (
+    'nft_tproxy', 'nft_socket')]
 for directory, name in targets:
     source = b.ABI_KERNEL / directory
     args = ['M=' + str(source), name + '.ko']

@@ -1,5 +1,18 @@
 # Symbol and dependency report — adapted modules
 
+## Bridge rules and TPROXY extension (24 modules)
+
+Current totals: 586 version records, 562 strong undefined-import checks, 82 real
+module exports, 7/7 host KCFI typeid matches. `nf_conntrack_bridge` depends only
+on built-in host exports (`nf_ct_bridge_register`, `br_ip6_fragment`,
+`br_dev_queue_push_xmit`, `ip_defrag`, `nf_ct_frag6_gather`, etc.);
+`nft_meta_bridge`, `nft_tproxy`, and `nft_socket` depend on `nf_tables` plus
+built-in host exports (`nf_tproxy_*`, `nf_defrag_ipv4/6_*`, `nf_sk_lookup_slow_v4/6`,
+`cgroup_get_from_path`); `nft_reject_bridge` depends on `nf_tables` and
+`nft_reject` plus built-in host `br_forward` and `nf_reject_skb_*`. All CRCs and
+dependencies resolve with zero fabricated exports; keep the rebuilt `nf_tables.ko`
+together with the 24-module set.
+
 ## Software flow offload extension (19 modules)
 
 Current totals: 485 version records, 466 strong undefined-import checks,

@@ -32,13 +32,15 @@ class ContractTests(unittest.TestCase):
             LIB.preserve_host_config(original, dict(original, CONFIG_NF_CONNTRACK_LABELS='y'))
         LIB.preserve_host_config(original, dict(original, CONFIG_NF_TABLES='m'))
 
-    def test_only_module_flowtable_configuration_is_allowed(self):
+    def test_only_module_flowtable_and_bridge_conntrack_configuration_is_allowed(self):
         original = {'CONFIG_NF_FLOW_TABLE': 'n', 'CONFIG_NF_FLOW_TABLE_INET': 'n',
-                    'CONFIG_NF_FLOW_TABLE_PROCFS': 'n', 'CONFIG_NF_CONNTRACK_LABELS': 'n'}
-        enabled = dict(original, CONFIG_NF_FLOW_TABLE='m', CONFIG_NF_FLOW_TABLE_INET='m')
+                    'CONFIG_NF_FLOW_TABLE_PROCFS': 'n', 'CONFIG_NF_CONNTRACK_BRIDGE': 'n',
+                    'CONFIG_NF_CONNTRACK_LABELS': 'n'}
+        enabled = dict(original, CONFIG_NF_FLOW_TABLE='m', CONFIG_NF_FLOW_TABLE_INET='m',
+                       CONFIG_NF_CONNTRACK_BRIDGE='m')
         LIB.preserve_host_config(original, enabled)
         for key, value in (('CONFIG_NF_FLOW_TABLE', 'y'), ('CONFIG_NF_FLOW_TABLE_PROCFS', 'y'),
-                           ('CONFIG_NF_CONNTRACK_LABELS', 'y')):
+                           ('CONFIG_NF_CONNTRACK_BRIDGE', 'y'), ('CONFIG_NF_CONNTRACK_LABELS', 'y')):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 LIB.preserve_host_config(original, dict(enabled, **{key: value}))
 
