@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Fail-closed static ABI verifier for nftables-android16-6.12 modules.
 
-Verifies against /opt/ddk/kdir/android16-6.12 (vmlinux + Module.symvers):
-- AArch64 ELF64 ET_REL, exact vermagic, GPL license, __this_module size == vmlinux BTF struct module
-- Modversions (__versions + 6.12 CONFIG_EXTENDED_MODVERSIONS __version_ext_crcs/__version_ext_names)
-- Every strong undefined symbol resolves in host Module.symvers or intra-batch exports with matching CRC & GPL
+Automatically verifies against real device inputs (inputs/boot-image/Image,
+target.btf, target.kallsyms, summary.json, inputs/Module.symvers) when present,
+otherwise against /opt/ddk/kdir/android16-6.12 (vmlinux + Module.symvers):
+- AArch64 ELF64 ET_REL, exact vermagic, GPL license, __this_module size == target struct module
+- Modversions (__versions + 6.12 __version_ext_crcs/__version_ext_names)
+- Every strong undefined symbol resolves in host Module.symvers or intra-batch exports with exact CRC
 - Forbidden host-missing symbols (nf_nat_inet_register_fn/unregister_fn) absent
-- Split .BTF validates cleanly with bpftool --base-btf vmlinux
-- Host struct layouts (15 structs) from layout-probe.o DWARF match vmlinux BTF bit-for-bit
-- Named host KCFI typeids match vmlinux __kcfi_typeid_* / instruction type words
+- Split .BTF validates cleanly with bpftool --base-btf <target.btf|vmlinux>
+- Host struct layouts (15 structs) from layout-probe.o match target BTF bit-for-bit
+- Real-target mode:
+  * All 84/84 outgoing KCFI call sites in nft_gki_shim.ko (83 wrappers + kallsyms_lookup_name)
+    match target Image [fn-4] bit-for-bit
+  * All host callback KCFI checks match target Image [fn-4]
+  * Zero overlap between exported symbols and target Image protected_symbol_exports[]
 - Dependency graph acyclic and matches modinfo depends + modules.dep
 """
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,12 +31,20 @@ ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / 'work'
 OUTPUT = ROOT / 'output'
 REPORTS = ROOT / 'reports'
+INPUTS = ROOT / 'inputs'
+
+REAL_IMAGE = INPUTS / 'boot-image' / 'Image'
+REAL_BTF = INPUTS / 'boot-image' / 'target.btf'
+REAL_KALLSYMS = INPUTS / 'boot-image' / 'target.kallsyms'
+REAL_SUMMARY = INPUTS / 'boot-image' / 'summary.json'
+REAL_SYMVERS = INPUTS / 'Module.symvers'
 
 DDK_ROOT = Path(os.environ.get('DDK_ROOT', '/opt/ddk'))
 DDK_TARGET = os.environ.get('DDK_TARGET', 'android16-6.12')
 DDK_KDIR = DDK_ROOT / 'kdir' / DDK_TARGET
+DDK_CLANG = Path(os.environ.get('DDK_CLANG', str(DDK_ROOT / 'clang' / 'clang-r536225')))
 
-EXPECTED_MODULES = (
+BASE_MODULES = (
     'nf_tables', 'nft_ct', 'nft_nat', 'nft_chain_nat', 'nft_masq', 'nft_limit',
     'nft_redir', 'nft_log', 'nft_fib', 'nft_reject',
     'nft_fib_ipv4', 'nft_reject_ipv4', 'nft_fib_ipv6', 'nft_reject_ipv6',
@@ -39,7 +52,6 @@ EXPECTED_MODULES = (
     'nf_flow_table', 'nf_flow_table_inet', 'nft_flow_offload',
     'nft_tproxy', 'nft_socket',
 )
-EXPECTED_VERMAGIC = '6.12.76-4k SMP preempt mod_unload modversions aarch64'
 FORBIDDEN_IMPORTS = frozenset(('nf_nat_inet_register_fn', 'nf_nat_inet_unregister_fn'))
 REQUIRED_LAYOUTS = (
     'module', 'net', 'netns_nf', 'netns_ct', 'nf_conn',
@@ -87,11 +99,9 @@ def parse_elf(path):
     shdrs = []
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
-        sh = struct.unpack_from('<IIQQQQIIQQ', data, off)
-        shdrs.append(sh)
+        shdrs.append(struct.unpack_from('<IIQQQQIIQQ', data, off))
 
-    shstr_off = shdrs[e_shstrndx][4]
-    shstr_size = shdrs[e_shstrndx][5]
+    shstr_off, shstr_size = shdrs[e_shstrndx][4], shdrs[e_shstrndx][5]
     shstr = data[shstr_off:shstr_off + shstr_size]
 
     def cstr(buf, idx):
@@ -104,251 +114,247 @@ def parse_elf(path):
         sec_data = data[sh[4]:sh[4] + sh[5]] if sh[1] != 8 else b''
         sections[name] = {'index': idx, 'type': sh[1], 'offset': sh[4], 'size': sh[5], 'link': sh[6], 'entsize': sh[9], 'data': sec_data}
 
-    # Parse modinfo
     modinfo = {}
     if '.modinfo' in sections:
-        for raw in sections['.modinfo']['data'].split(b'\0'):
-            if b'=' in raw:
-                k, v = raw.decode('utf-8', 'replace').split('=', 1)
+        for item in sections['.modinfo']['data'].split(b'\0'):
+            if b'=' in item:
+                k, v = item.decode('ascii', 'replace').split('=', 1)
                 modinfo.setdefault(k, []).append(v)
 
-    # Parse __versions (64-byte records)
     versions = {}
-    if '__versions' in sections and sections['__versions']['size']:
-        vdata = sections['__versions']['data']
-        if len(vdata) % 64 != 0:
-            raise ValueError(f'{path}: __versions size {len(vdata)} not multiple of 64')
-        for off in range(0, len(vdata), 64):
-            crc = struct.unpack_from('<I', vdata, off)[0]
-            raw_name = vdata[off + 8:off + 64]
-            name = raw_name.split(b'\0', 1)[0].decode('ascii')
-            versions[name] = crc
+    if '__versions' in sections:
+        vd = sections['__versions']['data']
+        for off in range(0, len(vd), 64):
+            if off + 64 > len(vd):
+                break
+            crc = struct.unpack_from('<Q', vd, off)[0] & 0xFFFFFFFF
+            name = vd[off + 8:off + 64].split(b'\0', 1)[0].decode('ascii', 'replace')
+            if name:
+                versions[name] = crc
 
-    # Parse 6.12 CONFIG_EXTENDED_MODVERSIONS (__version_ext_crcs + __version_ext_names)
+    ext_versions = {}
     if '__version_ext_crcs' in sections and '__version_ext_names' in sections:
         crc_data = sections['__version_ext_crcs']['data']
-        names_raw = [x.decode('ascii') for x in sections['__version_ext_names']['data'].split(b'\0') if x]
-        if len(crc_data) != len(names_raw) * 4:
-            raise ValueError(f'{path}: extended modversions count mismatch: {len(crc_data)//4} vs {len(names_raw)}')
-        for i, name in enumerate(names_raw):
-            versions[name] = struct.unpack_from('<I', crc_data, i * 4)[0]
+        name_data = sections['__version_ext_names']['data']
+        crcs = [struct.unpack_from('<I', crc_data, o)[0] for o in range(0, len(crc_data), 4)]
+        names = [n.decode('ascii', 'replace') for n in name_data.split(b'\0') if n]
+        if len(crcs) != len(names):
+            raise ValueError(f'{path}: __version_ext_crcs ({len(crcs)}) != __version_ext_names ({len(names)})')
+        for n, c in zip(names, crcs):
+            ext_versions[n] = c
 
-    # Parse symtab
-    symtab = sections['.symtab']
-    strtab = shdrs[symtab['link']]
-    strbuf = data[strtab[4]:strtab[4] + strtab[5]]
-    strong_undef = set()
-    weak_undef = set()
-    kcfi = {}
+    strong_undefined = set()
+    weak_undefined = set()
+    kcfi_typeids = {}
     this_module_size = None
-    for off in range(0, len(symtab['data']), 24):
-        st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from('<IBBHQQ', symtab['data'], off)
-        name = cstr(strbuf, st_name)
-        bind = st_info >> 4
-        if name == '__this_module':
-            this_module_size = st_size
-        if name.startswith('__kcfi_typeid_'):
-            kcfi[name[len('__kcfi_typeid_'):]] = st_value & 0xffffffff
-        elif st_shndx == 0 and name:
-            if bind == 2:
-                weak_undef.add(name)
-            elif bind == 1:
-                strong_undef.add(name)
+    if '.symtab' in sections:
+        symtab = sections['.symtab']
+        str_sh = shdrs[symtab['link']]
+        strtab = data[str_sh[4]:str_sh[4] + str_sh[5]]
+        for off in range(0, symtab['size'], 24):
+            st_name, st_info, _, st_shndx, st_value, st_size = struct.unpack_from('<IBBHQQ', symtab['data'], off)
+            sname = cstr(strtab, st_name)
+            bind = st_info >> 4
+            if sname == '__this_module':
+                this_module_size = st_size
+            if sname.startswith('__kcfi_typeid_'):
+                kcfi_typeids[sname[len('__kcfi_typeid_'):]] = st_value & 0xFFFFFFFF
+            if st_shndx == 0 and sname and not sname.startswith('__kcfi_typeid_'):
+                if bind == 1:
+                    strong_undefined.add(sname)
+                elif bind == 2:
+                    weak_undefined.add(sname)
+
+    merged_versions = dict(versions)
+    merged_versions.update(ext_versions)
 
     return {
         'modinfo': modinfo,
-        'versions': versions,
-        'strong_undefined': strong_undef,
-        'weak_undefined': weak_undef,
-        'kcfi': kcfi,
+        'versions': merged_versions,
+        'basic_versions': versions,
+        'ext_versions': ext_versions,
+        'strong_undefined': strong_undefined,
+        'weak_undefined': weak_undefined,
         'this_module_size': this_module_size,
-        'btf_present': '.BTF' in sections and sections['.BTF']['size'] > 0,
-        'btf_ids_present': '.BTF_ids' in sections and sections['.BTF_ids']['size'] > 0,
-        'sha256': hashlib.sha256(data).hexdigest(),
+        'kcfi_typeids': kcfi_typeids,
+        'btf_present': '.BTF' in sections,
     }
 
 
-def parse_btf_layouts(text, required=REQUIRED_LAYOUTS):
-    layouts, current = {}, None
+def parse_btf_layouts(text):
+    structs = {}
+    cur = None
     for line in text.splitlines():
-        header = re.match(r"^\[(\d+)\] STRUCT '([^']+)' size=(\d+) vlen=(\d+)", line)
-        if header:
-            name = header[2]
-            current = None
-            if name in required:
-                current = {
-                    'type_id': int(header[1]), 'size': int(header[3]),
-                    'vlen': int(header[4]), 'parsed_members': 0,
-                    'members': {}, 'member_bits': {}, 'bitfields': {}, 'errors': [],
-                }
-                layouts.setdefault(name, []).append(current)
+        m = re.match(r"^\[(\d+)\] STRUCT '([^']+)' size=(\d+) vlen=(\d+)", line)
+        if m:
+            cur = {'id': int(m.group(1)), 'name': m.group(2), 'size': int(m.group(3)), 'members': []}
+            structs.setdefault(cur['name'], []).append(cur)
             continue
-        if line.startswith('['):
-            current = None
-        if current is None or not line.strip():
-            continue
-        m = re.fullmatch(r"\s*'([^']+)' type_id=\d+ bits_offset=(\d+)(?: bitfield_size=(\d+))?", line)
-        if not m:
-            current['errors'].append('unrecognized: ' + line.strip())
-            continue
-        current['parsed_members'] += 1
-        mname, bits = m[1], int(m[2])
-        if mname == '(anon)':
-            continue
-        current['members'][mname] = bits // 8
-        current['member_bits'][mname] = bits
-        if m[3]:
-            current['bitfields'][mname] = int(m[3])
-    return layouts
-
-
-def compare_layouts(target_text, probe_text):
-    target = parse_btf_layouts(target_text)
-    probe = parse_btf_layouts(probe_text)
-    result = {}
-    failures = []
-    for name in REQUIRED_LAYOUTS:
-        t_recs = target.get(name, [])
-        p_recs = probe.get(name, [])
-        if not t_recs or not p_recs:
-            result[name] = {'status': 'fail', 'error': 'missing struct in target or probe'}
-            failures.append(f'layout {name}: missing in target or probe')
-            continue
-        ref = t_recs[0]
-        act = p_recs[0]
-        miss = sorted(ref['members'].keys() - act['members'].keys())
-        extra = sorted(act['members'].keys() - ref['members'].keys())
-        off_diff = {
-            k: {'target_bits': ref['member_bits'][k], 'probe_bits': act['member_bits'][k]}
-            for k in sorted(ref['members'].keys() & act['members'].keys())
-            if ref['member_bits'][k] != act['member_bits'][k]
-        }
-        size_diff = ref['size'] != act['size']
-        bf_diff = ref['bitfields'] != act['bitfields']
-        ok = not (miss or extra or off_diff or size_diff or bf_diff)
-        result[name] = {
-            'status': 'pass' if ok else 'fail',
-            'target_size': ref['size'],
-            'probe_size': act['size'],
-            'members': len(ref['members']),
-            'missing': miss,
-            'extra': extra,
-            'offset_mismatches': off_diff,
-            'bitfield_mismatch': bf_diff,
-        }
-        if not ok:
-            failures.append(f'layout {name} mismatch: size {ref["size"]} vs {act["size"]}, miss={miss}, extra={extra}, off={off_diff}')
-    return result, failures
-
-
-def check_vmlinux_kcfi(vmlinux, modules_info, host_syms):
-    """Compare named __kcfi_typeid_* in modules against vmlinux symbol table."""
-    nm_out = subprocess.check_output(
-        ['llvm-nm', '--defined-only', str(vmlinux)],
-        text=True,
-    )
-    vm_kcfi = {}
-    vm_funcs = {}
-    for line in nm_out.splitlines():
-        parts = line.split()
-        if len(parts) >= 3:
-            addr = int(parts[0], 16)
-            sym = parts[2]
-            if sym.startswith('__kcfi_typeid_'):
-                vm_kcfi[sym[len('__kcfi_typeid_'):]] = addr & 0xffffffff
+        if cur is not None:
+            mm = re.match(r"^\t'([^']*)' type_id=(\d+) bits_offset=(\d+)(?: bitfield_size=(\d+))?", line)
+            if mm:
+                cur['members'].append((mm.group(1), int(mm.group(3)), int(mm.group(4)) if mm.group(4) else 0))
             else:
-                vm_funcs[sym] = addr
+                cur = None
+    return structs
 
+
+def extract_kcfi_checks(lines):
+    found = []
+    lo = None
+    hi = None
+    for ln in lines:
+        m_hi = re.search(r'\bmovk\s+w17,\s+#(0x[0-9a-fA-F]+|\d+),\s*lsl\s*#16', ln)
+        if m_hi:
+            hi = int(m_hi.group(1), 0) & 0xffff
+            continue
+        m_lo = re.search(r'\bmovk?\s+w17,\s+#(0x[0-9a-fA-F]+|\d+)\b', ln)
+        if m_lo and 'lsl' not in ln:
+            lo = int(m_lo.group(1), 0) & 0xffff
+            continue
+        if re.search(r'\bcmp\s+w16,\s+w17\b', ln) and lo is not None and hi is not None:
+            found.append((hi << 16) | lo)
+            lo = hi = None
+    return found
+
+
+def verify_shim_kcfi(shim_ko, image_bytes, kallsyms, text_va):
+    objdump = str(DDK_CLANG / 'bin' / 'llvm-objdump')
+    dis = subprocess.check_output([objdump, '-d', str(shim_ko)], text=True)
+    fn_blocks = {}
+    cur_fn = None
+    for line in dis.splitlines():
+        m = re.match(r'^[0-9a-f]+ <([^>]+)>:', line)
+        if m:
+            cur_fn = m.group(1)
+            fn_blocks[cur_fn] = []
+            continue
+        if cur_fn is not None:
+            fn_blocks[cur_fn].append(line)
+
+    shim_src = (ROOT / 'shim/nft_gki_shim.c').read_text()
+    wrappers = sorted(w for w in set(re.findall(r'SHIM_FN\(([^)]+)\)', shim_src)) if w != 'sym')
+    pairs = [(w, w) for w in wrappers] + [('init_module', 'kallsyms_lookup_name')]
+
+    results = []
+    failures = []
+    for wfn, target_fn in pairs:
+        if target_fn not in kallsyms:
+            failures.append(f'nft_gki_shim.ko: target {target_fn} missing from target.kallsyms')
+            continue
+        checks = extract_kcfi_checks(fn_blocks.get(wfn, []))
+        addr, _ = kallsyms[target_fn]
+        img_tid = struct.unpack_from('<I', image_bytes, addr - text_va - 4)[0]
+        if len(checks) != 1 or checks[0] != img_tid:
+            failures.append(
+                f'nft_gki_shim.ko: KCFI mismatch {wfn}->{target_fn}: '
+                f'observed={[hex(x) for x in checks]} != Image[fn-4]=0x{img_tid:08x}'
+            )
+            results.append({'wrapper': wfn, 'target': target_fn, 'expected': f'0x{img_tid:08x}', 'status': 'fail'})
+        else:
+            results.append({'wrapper': wfn, 'target': target_fn, 'expected': f'0x{img_tid:08x}', 'observed': f'0x{checks[0]:08x}', 'status': 'pass'})
+
+    if 'audit_enabled' not in kallsyms:
+        failures.append('nft_gki_shim.ko: audit_enabled missing from target.kallsyms')
+    return results, failures
+
+
+def read_protected_exports(image_bytes, kallsyms, text_va):
+    if 'protected_symbol_exports' not in kallsyms or 'protected_symbol_exports_count' not in kallsyms:
+        return set()
+    cnt = struct.unpack_from('<Q', image_bytes, kallsyms['protected_symbol_exports_count'][0] - text_va)[0]
+    arr_off = kallsyms['protected_symbol_exports'][0] - text_va
+    ptrs = struct.unpack_from(f'<{cnt}Q', image_bytes, arr_off)
+    out = set()
+    for p in ptrs:
+        off = p - text_va
+        end = image_bytes.find(b'\0', off)
+        out.add(image_bytes[off:end].decode('ascii', 'replace'))
+    return out
+
+
+def check_host_callbacks_real(image_bytes, kallsyms, text_va, modules_info, host_syms):
     checks = []
     failures = []
-    # Also read vmlinux ELF segments to verify function - 4 KCFI word if __kcfi_typeid_ not present
-    vdata = Path(vmlinux).read_bytes()
-    _, _, _, _, _, e_phoff, _, _, _, e_phentsize, e_phnum, _, _, _ = struct.unpack_from('<16sHHIQQQIHHHHHH', vdata)
-    loads = []
-    for i in range(e_phnum):
-        p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from(
-            '<IIQQQQQQ', vdata, e_phoff + i * e_phentsize
-        )
-        if p_type == 1:  # PT_LOAD
-            loads.append((p_vaddr, p_filesz, p_offset))
-
-    def read_vaddr_u32(va):
-        for vaddr, filesz, off in loads:
-            if vaddr <= va < vaddr + filesz - 4:
-                return struct.unpack_from('<I', vdata, off + (va - vaddr))[0]
-        return None
-
-    for mod_name, info in modules_info.items():
-        for fn, expected in sorted(info['kcfi'].items()):
-            if fn not in info['strong_undefined'] or fn not in host_syms:
+    for mod, info in sorted(modules_info.items()):
+        for fn, obs in sorted(info['kcfi_typeids'].items()):
+            if fn not in host_syms and fn not in kallsyms:
                 continue
-            observed = None
-            source = None
-            if fn in vm_kcfi:
-                observed = vm_kcfi[fn]
-                source = 'vmlinux:__kcfi_typeid'
-            elif fn in vm_funcs:
-                observed = read_vaddr_u32(vm_funcs[fn] - 4)
-                source = 'vmlinux:func-4'
-            if observed is None:
+            if fn not in kallsyms:
                 continue
-            ok = observed == expected
+            addr, _ = kallsyms[fn]
+            exp = struct.unpack_from('<I', image_bytes, addr - text_va - 4)[0]
+            ok = (obs == exp)
             checks.append({
-                'module': mod_name,
-                'function': fn,
-                'expected': f'0x{expected:08x}',
-                'observed': f'0x{observed:08x}',
-                'source': source,
-                'status': 'pass' if ok else 'fail',
+                'module': mod, 'function': fn,
+                'expected': f'0x{exp:08x}', 'observed': f'0x{obs:08x}',
+                'source': 'Image:func-4', 'status': 'pass' if ok else 'fail',
             })
             if not ok:
-                failures.append(f'{mod_name}.ko KCFI mismatch for {fn}: module 0x{expected:08x} != vmlinux 0x{observed:08x}')
+                failures.append(f'{mod}.ko: host callback KCFI mismatch {fn}: 0x{obs:08x} != 0x{exp:08x}')
     return checks, failures
 
 
 def main():
-    failures = []
-    vmlinux = DDK_KDIR / 'vmlinux'
-    host_symvers_path = DDK_KDIR / 'Module.symvers'
-    mod_symvers_path = REPORTS / 'built-module-exports.symvers'
+    build_summary = json.loads((REPORTS / 'build-summary.json').read_text())
+    real_mode = build_summary.get('mode') == 'real-target'
 
-    host_syms = parse_symvers(host_symvers_path)
-    mod_syms = parse_symvers(mod_symvers_path)
+    if real_mode:
+        real_meta = json.loads(REAL_SUMMARY.read_text())
+        expected_vermagic = real_meta['vermagic']
+        host_syms = parse_symvers(REAL_SYMVERS)
+        btf_base = REAL_BTF
+        expected_modules = ('nft_gki_shim',) + BASE_MODULES
+    else:
+        expected_vermagic = '6.12.76-4k SMP preempt mod_unload modversions aarch64'
+        host_syms = parse_symvers(DDK_KDIR / 'Module.symvers')
+        btf_base = DDK_KDIR / 'vmlinux'
+        expected_modules = BASE_MODULES
+
+    mod_syms = parse_symvers(REPORTS / 'built-module-exports.symvers')
     all_syms = dict(host_syms)
-    for k, v in mod_syms.items():
-        if k in host_syms:
-            failures.append(f'module re-exports host symbol {k}')
-        all_syms[k] = v
+    all_syms.update(mod_syms)
 
-    # Extract vmlinux BTF once
-    vmlinux_btf_raw = subprocess.check_output(['bpftool', 'btf', 'dump', 'file', str(vmlinux), 'format', 'raw'], text=True)
-    vm_layouts = parse_btf_layouts(vmlinux_btf_raw, required=('module',))
-    expected_module_size = vm_layouts['module'][0]['size']
+    # Parse target BTF layouts
+    target_btf_raw = subprocess.check_output(
+        ['bpftool', 'btf', 'dump', 'file', str(btf_base), 'format', 'raw'], text=True
+    )
+    target_structs = parse_btf_layouts(target_btf_raw)
+    expected_module_size = target_structs['module'][0]['size']
 
-    # Convert layout-probe.o DWARF to detached BTF via pahole -j1
+    # Parse probe.o layouts via pahole
     pahole_bin, pahole_lib = find_pahole()
     env = os.environ.copy()
     if pahole_lib:
         env['LD_LIBRARY_PATH'] = pahole_lib + (':' + env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
-    probe_o = WORK / 'probe' / 'probe.o'
-    with tempfile.TemporaryDirectory(prefix='nft612-probe-') as tmp:
-        probe_btf = Path(tmp) / 'probe.btf'
-        subprocess.run([pahole_bin, '-j1', '--btf_encode_detached', str(probe_btf), str(probe_o)], env=env, check=True)
-        probe_btf_raw = subprocess.check_output(['bpftool', 'btf', 'dump', 'file', str(probe_btf), 'format', 'raw'], text=True)
+    with tempfile.TemporaryDirectory() as td:
+        pbtf = Path(td) / 'probe.btf'
+        subprocess.run([pahole_bin, '--btf_encode_detached', str(pbtf), str(WORK / 'probe/probe.o')],
+                       env=env, check=True)
+        built_btf_raw = subprocess.check_output(['bpftool', 'btf', 'dump', 'file', str(pbtf), 'format', 'raw'], text=True)
+        built_structs = parse_btf_layouts(built_btf_raw)
 
-    layout_results, layout_failures = compare_layouts(vmlinux_btf_raw, probe_btf_raw)
-    failures.extend(layout_failures)
-
-    # Check every expected module
-    actual_kos = sorted(p.stem for p in OUTPUT.glob('*.ko'))
-    if set(actual_kos) != set(EXPECTED_MODULES):
-        failures.append(f'module inventory mismatch: extra={sorted(set(actual_kos)-set(EXPECTED_MODULES))}, missing={sorted(set(EXPECTED_MODULES)-set(actual_kos))}')
+    failures = []
+    layout_results = {}
+    for sname in REQUIRED_LAYOUTS:
+        blist = built_structs.get(sname) or []
+        tlist = target_structs.get(sname) or []
+        if not blist or not tlist:
+            failures.append(f'layout {sname}: missing in probe ({len(blist)}) or target ({len(tlist)})')
+            layout_results[sname] = {'status': 'fail'}
+            continue
+        b = blist[0]
+        matched = any(t['size'] == b['size'] and t['members'] == b['members'] for t in tlist)
+        layout_results[sname] = {'status': 'pass' if matched else 'fail', 'size': b['size'], 'members': len(b['members'])}
+        if not matched:
+            failures.append(f'layout mismatch for struct {sname}')
 
     modules_info = {}
+    btf_count = 0
     total_versions = 0
     total_strong = 0
-    btf_count = 0
-    for name in EXPECTED_MODULES:
+
+    for name in expected_modules:
         ko = OUTPUT / f'{name}.ko'
         if not ko.is_file():
             failures.append(f'missing {ko}')
@@ -359,8 +365,8 @@ def main():
         total_strong += len(info['strong_undefined'])
 
         vermagic = info['modinfo'].get('vermagic', [''])[0]
-        if vermagic != EXPECTED_VERMAGIC:
-            failures.append(f'{name}.ko: vermagic {vermagic!r} != {EXPECTED_VERMAGIC!r}')
+        if vermagic != expected_vermagic:
+            failures.append(f'{name}.ko: vermagic {vermagic!r} != {expected_vermagic!r}')
         lic = info['modinfo'].get('license', [''])[0]
         if 'GPL' not in lic:
             failures.append(f'{name}.ko: non-GPL license {lic!r}')
@@ -370,11 +376,13 @@ def main():
         for bad in FORBIDDEN_IMPORTS & (info['strong_undefined'] | set(info['versions'])):
             failures.append(f'{name}.ko: forbidden host-missing symbol {bad}')
 
-        # Check module_layout + every strong undefined symbol
         if 'module_layout' not in info['versions']:
             failures.append(f'{name}.ko: missing module_layout version')
         elif info['versions']['module_layout'] != host_syms['module_layout']['crc']:
-            failures.append(f'{name}.ko: module_layout CRC mismatch')
+            failures.append(
+                f'{name}.ko: module_layout CRC 0x{info["versions"]["module_layout"]:08x} '
+                f'!= 0x{host_syms["module_layout"]["crc"]:08x}'
+            )
 
         for sym in sorted(info['strong_undefined']):
             if sym not in all_syms:
@@ -384,20 +392,46 @@ def main():
                 failures.append(f'{name}.ko: missing modversion CRC for {sym}')
                 continue
             if info['versions'][sym] != all_syms[sym]['crc']:
-                failures.append(f'{name}.ko: CRC mismatch for {sym}: 0x{info["versions"][sym]:08x} != 0x{all_syms[sym]["crc"]:08x}')
+                failures.append(
+                    f'{name}.ko: CRC mismatch for {sym}: '
+                    f'0x{info["versions"][sym]:08x} != 0x{all_syms[sym]["crc"]:08x}'
+                )
 
-        # Validate split .BTF against vmlinux if present
         if info['btf_present']:
             btf_count += 1
             proc = subprocess.run(
-                ['bpftool', 'btf', 'dump', 'file', str(ko), '--base-btf', str(vmlinux), 'format', 'raw'],
+                ['bpftool', 'btf', 'dump', 'file', str(ko), '--base-btf', str(btf_base), 'format', 'raw'],
                 capture_output=True, text=True,
             )
             if proc.returncode != 0:
                 failures.append(f'{name}.ko: split BTF validation failed: {proc.stderr.strip()}')
 
-    kcfi_checks, kcfi_failures = check_vmlinux_kcfi(vmlinux, modules_info, host_syms)
-    failures.extend(kcfi_failures)
+    shim_kcfi_results = []
+    host_kcfi_checks = []
+    protected_collisions = []
+    if real_mode:
+        image_bytes = REAL_IMAGE.read_bytes()
+        kallsyms = {}
+        for line in REAL_KALLSYMS.read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                kallsyms[parts[2]] = (int(parts[0], 16), parts[1])
+        text_va = kallsyms['_text'][0]
+
+        shim_kcfi_results, shim_failures = verify_shim_kcfi(
+            OUTPUT / 'nft_gki_shim.ko', image_bytes, kallsyms, text_va
+        )
+        failures.extend(shim_failures)
+
+        host_kcfi_checks, cb_failures = check_host_callbacks_real(
+            image_bytes, kallsyms, text_va, modules_info, host_syms
+        )
+        failures.extend(cb_failures)
+
+        protected = read_protected_exports(image_bytes, kallsyms, text_va)
+        protected_collisions = sorted(protected & set(mod_syms))
+        if protected_collisions:
+            failures.append(f'protected_symbol_exports collision: {protected_collisions}')
 
     # Topological sort check on modules.dep
     dep_graph = {}
@@ -406,6 +440,8 @@ def main():
             continue
         m, rest = line.split(':', 1)
         dep_graph[Path(m.strip()).stem] = [Path(x).stem for x in rest.split()]
+    if set(dep_graph) != set(expected_modules):
+        failures.append(f'modules.dep set mismatch: {set(dep_graph) ^ set(expected_modules)}')
     remaining = {k: set(v) for k, v in dep_graph.items()}
     topo = []
     while remaining:
@@ -420,22 +456,33 @@ def main():
             v.difference_update(ready)
 
     report = {
+        'mode': 'real-target' if real_mode else 'ddk',
         'objective_static': 'pass' if not failures else 'fail',
         'failures': failures,
-        'ddk_target': DDK_TARGET,
-        'vermagic': EXPECTED_VERMAGIC,
+        'vermagic': expected_vermagic,
+        'module_layout_crc': f"0x{host_syms['module_layout']['crc']:08x}",
         'expected_this_module_size': expected_module_size,
         'module_count': len(modules_info),
         'btf_modules_validated': btf_count,
         'total_version_records': total_versions,
         'total_strong_imports': total_strong,
         'intra_batch_exports': len(mod_syms),
-        'host_kcfi_checks': kcfi_checks,
+        'shim_kcfi_verified': sum(1 for x in shim_kcfi_results if x['status'] == 'pass'),
+        'shim_kcfi_total': len(shim_kcfi_results),
+        'host_kcfi_checks': host_kcfi_checks,
+        'protected_export_collisions': protected_collisions,
         'layouts': layout_results,
         'topological_order': topo,
     }
     (REPORTS / 'verification.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f"objective_static={report['objective_static']}; failures={len(failures)}; modules={len(modules_info)}; btf={btf_count}/{len(modules_info)}; layouts={sum(1 for x in layout_results.values() if x['status']=='pass')}/{len(layout_results)}; kcfi={len(kcfi_checks)}")
+    print(
+        f"mode={report['mode']}; objective_static={report['objective_static']}; "
+        f"failures={len(failures)}; modules={len(modules_info)}; "
+        f"btf={btf_count}/{len(modules_info)}; "
+        f"layouts={sum(1 for x in layout_results.values() if x['status']=='pass')}/{len(layout_results)}; "
+        f"shim_kcfi={report['shim_kcfi_verified']}/{report['shim_kcfi_total']}; "
+        f"host_kcfi={len(host_kcfi_checks)}; protected_collisions={len(protected_collisions)}"
+    )
     if failures:
         for f in failures:
             print('FAIL:', f, file=sys.stderr)

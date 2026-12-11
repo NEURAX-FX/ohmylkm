@@ -18,8 +18,7 @@ _nft_hotload_main() {
   ui_print "- Installing metadata to $MODPATH (no /system mount)"
   unzip -oq "$ZIPFILE" module.prop post-fs-data.sh -d "$MODPATH"
   chmod 0755 "$MODPATH/post-fs-data.sh" 2>/dev/null || true
-
-  ui_print "- Extracting 21 modules to $KODIR"
+  ui_print "- Extracting 22 modules to $KODIR"
   rm -rf "$TMPBASE"
   mkdir -p "$TMPBASE"
   unzip -oq "$ZIPFILE" 'modules/*' -d "$TMPBASE"
@@ -43,8 +42,7 @@ _nft_hotload_main() {
     ui_print "! modules_disabled=1; skipping hot-load"
     return 0
   fi
-
-  ORDER="nf_tables nft_ct nft_nat nft_chain_nat nft_masq nft_limit nft_redir nft_log nft_fib nft_reject nft_fib_ipv4 nft_reject_ipv4 nft_fib_ipv6 nft_reject_ipv6 nft_reject_inet nft_fib_inet nf_flow_table nf_flow_table_inet nft_flow_offload nft_tproxy nft_socket"
+  ORDER="nft_gki_shim nf_tables nft_ct nft_nat nft_chain_nat nft_masq nft_limit nft_redir nft_log nft_fib nft_reject nft_fib_ipv4 nft_reject_ipv4 nft_fib_ipv6 nft_reject_ipv6 nft_reject_inet nft_fib_inet nf_flow_table nf_flow_table_inet nft_flow_offload nft_tproxy nft_socket"
 
   mkdir -p /data/adb/$MODID 2>/dev/null
   : > "$LOG"

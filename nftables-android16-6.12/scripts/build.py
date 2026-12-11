@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
 """Out-of-tree DDK Kbuild driver for android16-6.12 nftables modules.
 
-Never modifies /opt/ddk. Stages only the required nftables/flowtable sources
-and 5 shadowed headers into work/src/, applies the 3 host-ABI-preserving
-patches, builds 21 modules + layout probe against /opt/ddk/kdir/android16-6.12,
-and copies verified outputs to output/.
+Never modifies /opt/ddk.
+When real-device inputs extracted by scripts/extract_boot.py exist under inputs/
+(inputs/Module.symvers, inputs/boot-image/target.btf, inputs/boot-image/summary.json),
+automatically builds in real-target mode:
+  - Overrides UTS_RELEASE to the real device's kernel release (exact vermagic)
+  - Adds nft_gki_shim.ko (resolves the 84 CONFIG_TRIM_UNUSED_KSYMS=y trimmed
+    symbols via kprobe kallsyms_lookup_name with KCFI-matching typed wrappers)
+  - Redirects strict modpost exclusively to inputs/Module.symvers
+  - Re-encodes split .BTF + .BTF_ids against inputs/boot-image/target.btf
+
+Without inputs/, falls back to DDK-only mode (21 modules against /opt/ddk).
 """
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -19,6 +27,12 @@ WORK = ROOT / 'work'
 OUTPUT = ROOT / 'output'
 REPORTS = ROOT / 'reports'
 PATCHES_DIR = ROOT / 'patches'
+SHIM_DIR = ROOT / 'shim'
+INPUTS_DIR = ROOT / 'inputs'
+
+REAL_SYMVERS = INPUTS_DIR / 'Module.symvers'
+REAL_BTF = INPUTS_DIR / 'boot-image' / 'target.btf'
+REAL_SUMMARY = INPUTS_DIR / 'boot-image' / 'summary.json'
 
 DDK_ROOT = Path(os.environ.get('DDK_ROOT', '/opt/ddk'))
 DDK_TARGET = os.environ.get('DDK_TARGET', 'android16-6.12')
@@ -26,18 +40,22 @@ DDK_SRC = DDK_ROOT / 'src' / DDK_TARGET
 DDK_KDIR = DDK_ROOT / 'kdir' / DDK_TARGET
 DDK_CLANG = Path(os.environ.get('DDK_CLANG', str(DDK_ROOT / 'clang' / 'clang-r536225')))
 
-PATCHES = (
+BASE_PATCHES = (
     '0001-preserve-struct-net-move-nft-state-to-pernet.patch',
     '0002-nft-chain-nat-inet-family-ops-adapter.patch',
     '0003-flowtable-private-pernet-host-abi.patch',
 )
+SHIM_PATCH = '0004-audit-enabled-indirect-for-gki-shim.patch'
 
-SHADOW_HEADERS = (
+BASE_SHADOW_HEADERS = (
     'include/net/net_namespace.h',
     'include/net/netns/conntrack.h',
     'include/net/netns/flow_table.h',
     'include/net/netfilter/nf_tables.h',
     'include/net/netfilter/nf_flow_table.h',
+)
+SHIM_SHADOW_HEADERS = (
+    'include/linux/audit.h',
 )
 
 NF_TABLES_OBJS = (
@@ -73,12 +91,9 @@ EXTRA_NETFILTER_HEADERS = (
     'nft_set_pipapo_avx2.h',
 )
 
-ALL_MODULES = (
-    ('net/netfilter', 'nf_tables'),
-    *(('net/netfilter', m) for m in NETFILTER_SINGLE_MODS),
-    ('net/netfilter', 'nf_flow_table'),
-    *(('net/ipv4/netfilter', m) for m in IPV4_MODS),
-    *(('net/ipv6/netfilter', m) for m in IPV6_MODS),
+PAHOLE_BTF_FEATURES = (
+    'encode_force,var,float,enum64,decl_tag,type_tag,'
+    'optimized_func,consistent_func,decl_tag_kfuncs'
 )
 
 NFT_CONFIG_H = """#ifndef _NFT_OUT_OF_TREE_CONFIG_H
@@ -113,9 +128,9 @@ NFT_CONFIG_H = """#ifndef _NFT_OUT_OF_TREE_CONFIG_H
 
 
 def kbuild_jobs():
-    value = os.environ.get('JOBS', '2')
-    if value not in ('1', '2'):
-        raise ValueError(f'JOBS must be 1 or 2; got {value!r}')
+    value = os.environ.get('JOBS', '8')
+    if not value.isdigit() or not (1 <= int(value) <= 32):
+        raise ValueError(f'JOBS must be an integer 1..32; got {value!r}')
     return value
 
 
@@ -144,81 +159,14 @@ def build_env():
     return env, pahole_bin
 
 
-def stage_sources(src_dir):
-    if src_dir.exists():
-        shutil.rmtree(src_dir)
-    src_dir.mkdir(parents=True)
-
-    files_to_copy = list(SHADOW_HEADERS)
-    for obj in NF_TABLES_OBJS + NF_FLOW_TABLE_OBJS:
-        files_to_copy.append('net/netfilter/' + obj[:-2] + '.c')
-    for mod in NETFILTER_SINGLE_MODS:
-        files_to_copy.append('net/netfilter/' + mod + '.c')
-    for hdr in EXTRA_NETFILTER_HEADERS:
-        files_to_copy.append('net/netfilter/' + hdr)
-    for mod in IPV4_MODS:
-        files_to_copy.append('net/ipv4/netfilter/' + mod + '.c')
-    for mod in IPV6_MODS:
-        files_to_copy.append('net/ipv6/netfilter/' + mod + '.c')
-
-    for rel in files_to_copy:
-        src = DDK_SRC / rel
-        if not src.is_file():
-            raise FileNotFoundError(f'missing DDK source file: {src}')
-        dst = src_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dst)
-
-    for patch_name in PATCHES:
-        patch_path = PATCHES_DIR / patch_name
-        subprocess.run(
-            ['patch', '-p1', '--no-backup-if-mismatch', '--fuzz=0', '-i', str(patch_path)],
-            cwd=src_dir,
-            check=True,
-        )
-
-    (src_dir / 'nft_config.h').write_text(NFT_CONFIG_H)
-
-    (src_dir / 'Kbuild').write_text(
-        'obj-m += net/netfilter/\n'
-        'obj-m += net/ipv4/netfilter/\n'
-        'obj-m += net/ipv6/netfilter/\n'
-    )
-
-    nf_kbuild = [
-        'NOSTDINC_FLAGS += -I$(NFT_SRC)/include',
-        'ccflags-y += -include $(NFT_SRC)/nft_config.h',
-        'obj-m += nf_tables.o',
-        'nf_tables-y := ' + ' '.join(NF_TABLES_OBJS),
-        'obj-m += nf_flow_table.o',
-        'nf_flow_table-y := ' + ' '.join(NF_FLOW_TABLE_OBJS),
-    ]
-    for mod in NETFILTER_SINGLE_MODS:
-        nf_kbuild.append(f'obj-m += {mod}.o')
-    (src_dir / 'net/netfilter/Kbuild').write_text('\n'.join(nf_kbuild) + '\n')
-
-    v4_kbuild = [
-        'NOSTDINC_FLAGS += -I$(NFT_SRC)/include',
-        'ccflags-y += -include $(NFT_SRC)/nft_config.h',
-        *(f'obj-m += {m}.o' for m in IPV4_MODS),
-    ]
-    (src_dir / 'net/ipv4/netfilter/Kbuild').write_text('\n'.join(v4_kbuild) + '\n')
-
-    v6_kbuild = [
-        'NOSTDINC_FLAGS += -I$(NFT_SRC)/include',
-        'ccflags-y += -include $(NFT_SRC)/nft_config.h',
-        *(f'obj-m += {m}.o' for m in IPV6_MODS),
-    ]
-    (src_dir / 'net/ipv6/netfilter/Kbuild').write_text('\n'.join(v6_kbuild) + '\n')
-
-def build_strict_modpost(host_dir, env):
+def build_strict_modpost(host_dir, env, symvers_override=None):
     """Build an unpatched modpost in work/host/ without modifying /opt/ddk.
 
-    Ylarod's DDK intentionally comments out check_exports(mod) and
-    s->module = exp->module in scripts/mod/modpost.c, which suppresses
-    undefined-symbol checks, MODULE_INFO(depends), and all __versions /
-    __version_ext_crcs records. Re-enabling them restores strict KMI CRC
-    generation and real dependency tracking.
+    Ylarod's DDK comments out check_exports(mod) and s->module = exp->module in
+    scripts/mod/modpost.c, suppressing undefined-symbol checks, depends, and all
+    modversions CRCs. Re-enabling them restores strict KMI CRC generation.
+    If symvers_override is provided, returns a wrapper script that redirects
+    modpost's host -i Module.symvers input to the real device's Module.symvers.
     """
     host_dir.mkdir(parents=True, exist_ok=True)
     src_mod = DDK_SRC / 'scripts/mod'
@@ -252,8 +200,139 @@ def build_strict_modpost(host_dir, env):
         str(kdir_mod / 'sumversion.o'),
         str(kdir_mod / 'symsearch.o'),
     ], env=env, check=True)
-    return modpost_bin
 
+    if symvers_override is None:
+        return modpost_bin
+
+    wrap = host_dir / 'modpost-real.sh'
+    wrap.write_text(
+        '#!/bin/sh\n'
+        'set -eu\n'
+        f'REAL_MODPOST="{modpost_bin}"\n'
+        f'REAL_SYMVERS="{symvers_override}"\n'
+        'set -- "$@"\n'
+        'n=$#\n'
+        'i=1\n'
+        'replace_next=0\n'
+        'while [ "$i" -le "$n" ]; do\n'
+        '  arg="$1"; shift\n'
+        '  if [ "$replace_next" = 1 ]; then\n'
+        '    case "$arg" in\n'
+        '      ./Module.symvers|*/kdir/*/Module.symvers) arg="$REAL_SYMVERS" ;;\n'
+        '    esac\n'
+        '    replace_next=0\n'
+        '  elif [ "$arg" = "-i" ]; then\n'
+        '    replace_next=1\n'
+        '  fi\n'
+        '  set -- "$@" "$arg"\n'
+        '  i=$((i + 1))\n'
+        'done\n'
+        'exec "$REAL_MODPOST" "$@"\n'
+    )
+    wrap.chmod(wrap.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return wrap
+
+
+def stage_sources(src_dir, real_mode, target_release):
+    if src_dir.exists():
+        shutil.rmtree(src_dir)
+    src_dir.mkdir(parents=True)
+
+    shadow_headers = list(BASE_SHADOW_HEADERS)
+    patches = list(BASE_PATCHES)
+    if real_mode:
+        shadow_headers.extend(SHIM_SHADOW_HEADERS)
+        patches.append(SHIM_PATCH)
+
+    files_to_copy = list(shadow_headers)
+    for obj in NF_TABLES_OBJS + NF_FLOW_TABLE_OBJS:
+        files_to_copy.append('net/netfilter/' + obj[:-2] + '.c')
+    for mod in NETFILTER_SINGLE_MODS:
+        files_to_copy.append('net/netfilter/' + mod + '.c')
+    for hdr in EXTRA_NETFILTER_HEADERS:
+        files_to_copy.append('net/netfilter/' + hdr)
+    for mod in IPV4_MODS:
+        files_to_copy.append('net/ipv4/netfilter/' + mod + '.c')
+    for mod in IPV6_MODS:
+        files_to_copy.append('net/ipv6/netfilter/' + mod + '.c')
+
+    for rel in files_to_copy:
+        src = DDK_SRC / rel
+        if not src.is_file():
+            raise FileNotFoundError(f'missing DDK source file: {src}')
+        dst = src_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+
+    if real_mode:
+        shutil.copyfile(SHIM_DIR / 'nft_gki_shim.c', src_dir / 'net/netfilter/nft_gki_shim.c')
+        uts = src_dir / 'include/generated/utsrelease.h'
+        uts.parent.mkdir(parents=True, exist_ok=True)
+        uts.write_text(f'#define UTS_RELEASE "{target_release}"\n')
+
+    for patch_name in patches:
+        patch_path = PATCHES_DIR / patch_name
+        subprocess.run(
+            ['patch', '-p1', '--no-backup-if-mismatch', '--fuzz=0', '-i', str(patch_path)],
+            cwd=src_dir,
+            check=True,
+        )
+
+    (src_dir / 'nft_config.h').write_text(NFT_CONFIG_H)
+
+    (src_dir / 'Kbuild').write_text(
+        'obj-m += net/netfilter/\n'
+        'obj-m += net/ipv4/netfilter/\n'
+        'obj-m += net/ipv6/netfilter/\n'
+    )
+
+    nf_kbuild = [
+        'NOSTDINC_FLAGS += -I$(NFT_SRC)/include',
+        'ccflags-y += -include $(NFT_SRC)/nft_config.h',
+    ]
+    if real_mode:
+        nf_kbuild.append('obj-m += nft_gki_shim.o')
+    nf_kbuild.extend([
+        'obj-m += nf_tables.o',
+        'nf_tables-y := ' + ' '.join(NF_TABLES_OBJS),
+        'obj-m += nf_flow_table.o',
+        'nf_flow_table-y := ' + ' '.join(NF_FLOW_TABLE_OBJS),
+    ])
+    for mod in NETFILTER_SINGLE_MODS:
+        nf_kbuild.append(f'obj-m += {mod}.o')
+    (src_dir / 'net/netfilter/Kbuild').write_text('\n'.join(nf_kbuild) + '\n')
+
+    v4_kbuild = [
+        'NOSTDINC_FLAGS += -I$(NFT_SRC)/include',
+        'ccflags-y += -include $(NFT_SRC)/nft_config.h',
+        *(f'obj-m += {m}.o' for m in IPV4_MODS),
+    ]
+    (src_dir / 'net/ipv4/netfilter/Kbuild').write_text('\n'.join(v4_kbuild) + '\n')
+
+    v6_kbuild = [
+        'NOSTDINC_FLAGS += -I$(NFT_SRC)/include',
+        'ccflags-y += -include $(NFT_SRC)/nft_config.h',
+        *(f'obj-m += {m}.o' for m in IPV6_MODS),
+    ]
+    (src_dir / 'net/ipv6/netfilter/Kbuild').write_text('\n'.join(v6_kbuild) + '\n')
+
+
+def reencode_btf_against_target(ko_path, pahole_bin, env):
+    objcopy = str(DDK_CLANG / 'bin' / 'llvm-objcopy')
+    resolve_btfids = str(DDK_KDIR / 'tools/bpf/resolve_btfids/resolve_btfids')
+    btf_env = env.copy()
+    btf_env['LLVM_OBJCOPY'] = objcopy
+    subprocess.run([objcopy, '--remove-section=.BTF', '--remove-section=.BTF.base', str(ko_path)],
+                   env=btf_env, check=True)
+    subprocess.run([
+        pahole_bin, '-J',
+        f'--btf_features={PAHOLE_BTF_FEATURES}',
+        '--lang_exclude=rust',
+        '--btf_base', str(REAL_BTF),
+        str(ko_path),
+    ], env=btf_env, check=True)
+    subprocess.run([resolve_btfids, '-b', str(REAL_BTF), str(ko_path)],
+                   env=btf_env, check=True)
 
 
 def main():
@@ -262,12 +341,40 @@ def main():
         if not p.exists():
             sys.exit(f'missing DDK prerequisite: {p}')
 
+    real_mode = (
+        os.environ.get('DDK_ONLY', '0') != '1'
+        and REAL_SYMVERS.is_file()
+        and REAL_BTF.is_file()
+        and REAL_SUMMARY.is_file()
+    )
+    if real_mode:
+        real_meta = json.loads(REAL_SUMMARY.read_text())
+        target_release = real_meta['vermagic'].split()[0]
+    else:
+        target_release = (DDK_KDIR / 'include/config/kernel.release').read_text().strip()
+
+    all_modules = []
+    if real_mode:
+        all_modules.append(('net/netfilter', 'nft_gki_shim'))
+    all_modules.extend([
+        ('net/netfilter', 'nf_tables'),
+        *(('net/netfilter', m) for m in NETFILTER_SINGLE_MODS),
+        ('net/netfilter', 'nf_flow_table'),
+        *(('net/ipv4/netfilter', m) for m in IPV4_MODS),
+        *(('net/ipv6/netfilter', m) for m in IPV6_MODS),
+    ])
+
     env, pahole_bin = build_env()
+    if real_mode and not pahole_bin:
+        sys.exit('pahole required to re-encode split BTF against target.btf')
+
     src_dir = WORK / 'src'
     probe_dir = WORK / 'probe'
     REPORTS.mkdir(parents=True, exist_ok=True)
-    modpost_bin = build_strict_modpost(WORK / 'host', env)
-    stage_sources(src_dir)
+    modpost_bin = build_strict_modpost(
+        WORK / 'host', env, symvers_override=REAL_SYMVERS if real_mode else None
+    )
+    stage_sources(src_dir, real_mode, target_release)
 
     make_common = [
         'make', '-C', str(DDK_KDIR),
@@ -277,9 +384,14 @@ def main():
         'MODULE_PAHOLE_FLAGS=',
         f'-j{jobs}',
     ]
+    if real_mode:
+        # Ensure both stage-1 CC and stage-2 modfinal (.mod.o vermagic) see shadowed utsrelease.h
+        make_common.append(f'NOSTDINC_FLAGS=-nostdinc -I{src_dir}/include')
     if pahole_bin:
         make_common.append(f'PAHOLE={pahole_bin}')
-    print(f'==> Building {len(ALL_MODULES)} modules against {DDK_KDIR} (JOBS={jobs})')
+
+    mode_label = f'REAL TARGET ({target_release})' if real_mode else f'DDK ({target_release})'
+    print(f'==> Building {len(all_modules)} modules [{mode_label}] (JOBS={jobs})')
     subprocess.run([*make_common, f'M={src_dir}', 'modules'], env=env, check=True)
 
     # Compile host layout probe with identical shadow headers & nft_config.h
@@ -301,13 +413,15 @@ def main():
 
     hashes = {}
     dep_lines = []
-    built_set = {name for _, name in ALL_MODULES}
-    for subdir, name in ALL_MODULES:
+    built_set = {name for _, name in all_modules}
+    for subdir, name in all_modules:
         ko_src = src_dir / subdir / f'{name}.ko'
         if not ko_src.is_file():
             sys.exit(f'expected module not built: {ko_src}')
         ko_dst = OUTPUT / f'{name}.ko'
         shutil.copyfile(ko_src, ko_dst)
+        if real_mode:
+            reencode_btf_against_target(ko_dst, pahole_bin, env)
         hashes[f'{name}.ko'] = hashlib.sha256(ko_dst.read_bytes()).hexdigest()
 
     for name in sorted(built_set):
@@ -325,15 +439,18 @@ def main():
     shutil.copyfile(src_dir / 'Module.symvers', REPORTS / 'built-module-exports.symvers')
 
     summary = {
+        'mode': 'real-target' if real_mode else 'ddk',
         'ddk_target': DDK_TARGET,
         'ddk_kdir': str(DDK_KDIR),
-        'kernel_release': (DDK_KDIR / 'include/config/kernel.release').read_text().strip(),
+        'kernel_release': target_release,
+        'symvers_source': str(REAL_SYMVERS if real_mode else DDK_KDIR / 'Module.symvers'),
+        'btf_base': str(REAL_BTF if real_mode else DDK_KDIR / 'vmlinux'),
         'pahole': pahole_bin,
         'module_count': len(hashes),
         'artifacts_sha256': hashes,
     }
     (REPORTS / 'build-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-    print(f'==> Built {len(hashes)} modules into {OUTPUT}')
+    print(f'==> Built {len(hashes)} modules into {OUTPUT} ({mode_label})')
 
 
 if __name__ == '__main__':

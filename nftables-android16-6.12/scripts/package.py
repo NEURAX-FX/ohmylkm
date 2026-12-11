@@ -92,7 +92,7 @@ def main():
         f'version={VERSION}-hotload\n'
         f'versionCode=1\n'
         f'author=ohmylkm\n'
-        f'description=Extracts 21 adapted android16-6.12 (4K pages) nftables modules to /data/local/tmp/nftables-android16-6.12/modules (no /system mount), hot-loads in-place in dependency order on flash, and persists at post-fs-data. Requires host kernel with CONFIG_TRIM_UNUSED_KSYMS=n.\n'
+        f'description=Extracts 22 adapted android16-6.12 (6.12.69-android16-6-4k) modules (nft_gki_shim + 21 nftables) to /data/local/tmp/nftables-android16-6.12/modules (no /system mount), hot-loads in-place in dependency order on flash, and persists at post-fs-data. Supports stock GKI CONFIG_TRIM_UNUSED_KSYMS=y with full KCFI.\n'
     )
 
     deps_bytes = dep_path.read_bytes()

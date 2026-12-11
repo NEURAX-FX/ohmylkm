@@ -3,4 +3,4 @@ name=Android 16 6.12 nftables LKM
 version=1.0
 versionCode=1
 author=ohmylkm
-description=Loads 21 adapted android16-6.12 (4K pages) nftables modules at post-fs-data, including inet NAT, software flow offload, and TPROXY/socket. Requires host kernel with CONFIG_TRIM_UNUSED_KSYMS=n (untrimmed ksymtab).
+description=Loads 22 adapted android16-6.12 (6.12.69-android16-6-4k) modules (nft_gki_shim + 21 nftables/flowtable/TPROXY/socket) in dependency order at post-fs-data. Supports stock GKI CONFIG_TRIM_UNUSED_KSYMS=y with full KCFI and modversions.

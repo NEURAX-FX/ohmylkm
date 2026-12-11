@@ -1,0 +1,12 @@
+--- a/include/linux/audit.h
++++ b/include/linux/audit.h
+@@ -200,7 +200,8 @@
+ 	return tsk->sessionid;
+ }
+ 
+-extern u32 audit_enabled;
++extern u32 *nft_gki_audit_enabled_ptr;
++#define audit_enabled (*nft_gki_audit_enabled_ptr)
+ 
+ extern int audit_signal_info(int sig, struct task_struct *t);
+ 
