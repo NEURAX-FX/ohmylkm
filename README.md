@@ -19,6 +19,7 @@ Magisk packaging and loader scripts.
 | `nftables-mt6989/tests/` | Regression tests for scripts and generated ELF metadata |
 | `nftables-mt6989/magisk/` | Magisk module source; `post-fs-data.sh` loads the modules |
 | `nftables-mt6989/load.sh` | Manual one-shot loader for adb/root shell |
+| `nftables-android16-6.12/` | Out-of-tree Android 16 6.12 (`6.12.76-4k`) DDK nftables LKM project (21 modules, boot-load & `/data/local/tmp` hot-load Magisk/KSU packaging) |
 | `mali-pidns-r44p1/` | Validated-callsite auxiliary LKM for Mali r44p1 context creation in PID namespaces; no GPU-module replacement (device validation pending) |
 | `vgem-mt6989/` | External DRM VGEM module for MT6989 with binary and timeline syncobj flags |
 | `storage-mt6989/` | NVMe target (loopback) and Btrfs external LKMs, built from the pinned source without patches |

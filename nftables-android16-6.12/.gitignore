@@ -1,0 +1,9 @@
+work/
+output/
+reports/
+magisk/*.zip
+magisk/nftables-android16-6.12/system/lib/modules/*.ko
+*.tar.gz
+*.zip
+__pycache__/
+*.pyc

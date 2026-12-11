@@ -1,0 +1,26 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* Compile with the module's exact out-of-tree Kbuild flags; never load this probe. */
+#include <linux/module.h>
+#include <net/net_namespace.h>
+#include <net/netfilter/nf_conntrack.h>
+#include <net/netfilter/nf_conntrack_extend.h>
+#include <linux/netfilter.h>
+#include <linux/cgroup.h>
+#include <net/sock.h>
+#include <linux/skbuff.h>
+
+struct module probe_module;
+struct net probe_net;
+struct netns_nf probe_netns_nf;
+struct netns_ct probe_netns_ct;
+struct nf_conn probe_nf_conn;
+struct nf_conntrack_net probe_nf_conntrack_net;
+struct nf_ct_ext probe_nf_ct_ext;
+struct nf_hook_state probe_nf_hook_state;
+struct nf_hook_ops probe_nf_hook_ops;
+struct nf_tcp_net probe_nf_tcp_net;
+struct nf_udp_net probe_nf_udp_net;
+struct nf_ip_net probe_nf_ip_net;
+struct cgroup probe_cgroup;
+struct sock probe_sock;
+struct sk_buff probe_sk_buff;
