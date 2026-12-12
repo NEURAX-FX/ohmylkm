@@ -20,7 +20,7 @@
     "clang_sha256": "6b0fedc031f936640c058fe19096b7c76ea0504fca1e2434999868d7fe0e968a"
   },
   "inputs": {
-    "target.config": "02afd1a2394053e3c53b43650e602256e933f966dd56e0bcd4324c7509dac5fa",
+    "target.config": "f4294f06dae58cdf99f12460c4415a509c258dd29881ac3f730dd1ef38f9fcd4",
     "Module.symvers": "fab1af59397cb4c2dfc900f0c08e5ee32f660d6aa9113481528fa9c1d0f71a96"
   },
   "target_release": "6.1.115-android14-oki-xiaoxiaow",

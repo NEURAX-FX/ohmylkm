@@ -72,12 +72,18 @@ output directory; move or remove prior generated output first.
 
 Modules built:
 
-`nf_tables`, `nft_ct`, `nft_nat`, `nft_chain_nat`, `nft_masq`, `nft_limit`,
-`nft_redir`, `nft_log`, `nft_fib`, `nft_reject`, `nft_fib_ipv4`,
-`nft_reject_ipv4`, `nft_fib_ipv6`, `nft_reject_ipv6`, `nft_fib_inet`,
-`nft_reject_inet`, `nf_flow_table`, `nf_flow_table_inet`, `nft_flow_offload`,
-`nf_conntrack_bridge`, `nft_meta_bridge`, `nft_reject_bridge`, `nft_tproxy`,
-`nft_socket`.
+`nf_tables` (`IPV4`/`IPV6`/`INET`/`ARP`/`NETDEV`/`BRIDGE`), `nfnetlink_osf`,
+`nf_dup_netdev`, `nft_ct`, `nft_nat`, `nft_chain_nat`, `nft_masq`, `nft_limit`,
+`nft_redir`, `nft_log`, `nft_fib`, `nft_reject`, `nft_compat`, `nft_connlimit`,
+`nft_numgen`, `nft_objref`, `nft_queue`, `nft_quota`, `nft_tunnel`, `nft_hash`,
+`nft_osf`, `nft_xfrm`, `nft_tproxy`, `nft_socket`, `nft_dup_netdev`,
+`nft_fwd_netdev`, `nft_fib_ipv4`, `nft_reject_ipv4`, `nft_dup_ipv4`,
+`nft_fib_ipv6`, `nft_reject_ipv6`, `nft_dup_ipv6`, `nft_fib_inet`,
+`nft_reject_inet`, `nft_fib_netdev`, `nft_reject_netdev`, `nf_flow_table`,
+`nf_flow_table_inet`, `nft_flow_offload`, `nf_conntrack_bridge`,
+`nft_meta_bridge`, `nft_reject_bridge` (42 modules total; `nft_synproxy` /
+`nf_synproxy_core` remain excluded because enabling `CONFIG_NETFILTER_SYNPROXY`
+mutates built-in `enum nf_ct_ext_id` / `struct nf_ct_ext`).
 
 ## Software flow offloading
 
@@ -143,9 +149,10 @@ python3 -m unittest discover -s tests -v
 ```
 
 The reference build passed these checks, but that result is bound to the
-private target image and build hashes. It is not a runtime safety claim.
-Module `.BTF` sections are absent because the original vmlinux ELF is not
-available; the target loader tolerates this.
+private target image (`boot-mt6989.img`) and build hashes. It is not a runtime
+safety claim. Every `.ko` carries a split `.BTF` section encoded with `pahole`
+(`scripts/pahole-flags.sh`) and `resolve_btfids` against the extracted
+`inputs/boot-image/target.btf`, verified with `bpftool --base-btf`.
 
 ## Magisk module
 
@@ -153,7 +160,7 @@ The flashable module source lives in `magisk/nftables-mt6989/`. It contains:
 
 - `module.prop`
 - `customize.sh`
-- `post-fs-data.sh` — loads 24 modules in dependency order at `post-fs-data`
+- `post-fs-data.sh` — loads 42 modules in dependency order at `post-fs-data`
 - `META-INF/com/google/android/update-binary` — standard Magisk installer hook
 - `system/lib/modules/*.ko` (populate from `output/abi-port/`)
 
@@ -167,7 +174,7 @@ Build the zip after copying the desired modules:
 ```sh
 cp output/abi-port/*.ko magisk/nftables-mt6989/system/lib/modules/
 cd magisk/nftables-mt6989
-zip -r -X ../nftables-mt6989-magisk-v1.2-bridge-tproxy.zip module.prop customize.sh post-fs-data.sh META-INF system
+zip -r -X ../nftables-mt6989-magisk-v1.3-full.zip module.prop customize.sh post-fs-data.sh META-INF system
 ```
 
 The ZIP is flashable only when Magisk is installed; its standard

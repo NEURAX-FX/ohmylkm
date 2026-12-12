@@ -29,11 +29,10 @@ if [ "$(cat /proc/sys/kernel/modules_disabled 2>/dev/null || echo 0)" = "1" ]; t
   exit 0
 fi
 
-# Core first, then leaves; this is the verified dependency order
-# (FIB: common -> ipv4/ipv6 -> inet, REJECT: common -> family/inet/bridge,
-# flow offload: flowtable core -> inet type -> nft expression,
-# bridge: conntrack bridge -> meta/reject, tproxy/socket).
-ORDER="nf_tables nft_ct nft_nat nft_chain_nat nft_masq nft_limit nft_redir nft_log nft_fib nft_reject nft_fib_ipv4 nft_reject_ipv4 nft_fib_ipv6 nft_reject_ipv6 nft_reject_inet nft_fib_inet nf_flow_table nf_flow_table_inet nft_flow_offload nf_conntrack_bridge nft_meta_bridge nft_reject_bridge nft_tproxy nft_socket"
+# Core/helpers first, then leaves; verified topological dependency order
+# (core: nf_tables/nfnetlink_osf/nf_dup_netdev/nf_flow_table/nf_conntrack_bridge,
+# FIB/REJECT: common -> ipv4/ipv6 -> inet/netdev/bridge, flow offload, dup/osf/compat/etc.).
+ORDER="nf_tables nfnetlink_osf nf_dup_netdev nf_flow_table nf_conntrack_bridge nft_ct nft_nat nft_chain_nat nft_masq nft_limit nft_redir nft_log nft_fib nft_reject nft_compat nft_connlimit nft_numgen nft_objref nft_queue nft_quota nft_tunnel nft_hash nft_osf nft_xfrm nft_tproxy nft_socket nft_dup_netdev nft_fwd_netdev nft_fib_ipv4 nft_reject_ipv4 nft_dup_ipv4 nft_fib_ipv6 nft_reject_ipv6 nft_dup_ipv6 nft_fib_inet nft_reject_inet nft_fib_netdev nft_reject_netdev nf_flow_table_inet nft_flow_offload nft_meta_bridge nft_reject_bridge"
 
 fail=0
 for m in $ORDER; do

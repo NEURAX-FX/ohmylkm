@@ -1,6 +1,6 @@
 id=nftables-mt6989
 name=MT6989 nftables LKM
-version=1.2
-versionCode=3
+version=1.3
+versionCode=4
 author=ohmylkm
-description=Loads 24 adapted MT6989 nftables modules at post-fs-data, including inet NAT, software flow offload, bridge rules, and TPROXY/socket. Does not enable hardware offload or change firewall rules.
+description=Loads all 42 ABI-compatible MT6989 nftables modules at post-fs-data (IPv4/IPv6/inet/ARP/netdev/bridge, NAT, software flow offload, TPROXY/socket, compat, connlimit, queue, quota, tunnel, hash, OSF, xfrm, dup/fwd). Does not enable hardware offload or change firewall rules.

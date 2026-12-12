@@ -20,35 +20,56 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_MODULES = (
-    'nf_tables', 'nft_ct', 'nft_nat', 'nft_chain_nat', 'nft_masq', 'nft_limit',
-    'nft_redir', 'nft_log', 'nft_fib', 'nft_reject', 'nft_fib_ipv4',
-    'nft_reject_ipv4', 'nft_fib_ipv6', 'nft_reject_ipv6', 'nft_fib_inet',
-    'nft_reject_inet', 'nf_flow_table', 'nf_flow_table_inet', 'nft_flow_offload',
+    'nf_tables', 'nfnetlink_osf', 'nf_dup_netdev',
+    'nft_ct', 'nft_nat', 'nft_chain_nat', 'nft_masq', 'nft_limit',
+    'nft_redir', 'nft_log', 'nft_fib', 'nft_reject',
+    'nft_compat', 'nft_connlimit', 'nft_numgen', 'nft_objref',
+    'nft_queue', 'nft_quota', 'nft_tunnel', 'nft_hash', 'nft_osf',
+    'nft_xfrm', 'nft_tproxy', 'nft_socket',
+    'nft_dup_netdev', 'nft_fwd_netdev',
+    'nft_fib_ipv4', 'nft_reject_ipv4', 'nft_dup_ipv4',
+    'nft_fib_ipv6', 'nft_reject_ipv6', 'nft_dup_ipv6',
+    'nft_fib_inet', 'nft_reject_inet', 'nft_fib_netdev', 'nft_reject_netdev',
+    'nf_flow_table', 'nf_flow_table_inet', 'nft_flow_offload',
     'nf_conntrack_bridge', 'nft_meta_bridge', 'nft_reject_bridge',
-    'nft_tproxy', 'nft_socket',
 )
 EXPECTED_VERMAGIC = '6.1.115-android14-oki-xiaoxiaow SMP preempt mod_unload modversions aarch64'
 REQUIRED_LAYOUTS = ('net', 'module', 'netns_nf', 'netns_ct', 'nf_conn',
                     'nf_conntrack_net', 'nf_ct_ext', 'nf_hook_state', 'nf_hook_ops',
                     'nf_tcp_net', 'nf_udp_net', 'nf_ip_net',
                     'net_bridge_port', 'br_input_skb_cb', 'nf_ct_bridge_info',
-                    'cgroup', 'sock', 'sk_buff')
+                    'cgroup', 'sock', 'sk_buff',
+                    'xt_match', 'xt_target', 'xt_action_param',
+                    'nf_conncount_list', 'ip_tunnel_info', 'xfrm_state',
+                    'nf_queue_entry')
 FORBIDDEN_NAT_IMPORTS = frozenset(('nf_nat_inet_register_fn', 'nf_nat_inet_unregister_fn'))
 REQUIRED_ABI_CONFIG = {
     'CONFIG_MODVERSIONS': 'y', 'CONFIG_CFI_CLANG': 'y', 'CONFIG_LTO_NONE': 'y',
     'CONFIG_DEBUG_INFO_BTF': 'y', 'CONFIG_DEBUG_INFO_BTF_MODULES': 'y',
     'CONFIG_MODULE_ALLOW_BTF_MISMATCH': 'y', 'CONFIG_MODULE_SIG_FORCE': 'n',
+    'CONFIG_NF_TABLES_ARP': 'y', 'CONFIG_NF_TABLES_NETDEV': 'y',
     'CONFIG_NF_FLOW_TABLE': 'm', 'CONFIG_NF_FLOW_TABLE_INET': 'm',
     'CONFIG_NFT_FLOW_OFFLOAD': 'm', 'CONFIG_NF_FLOW_TABLE_PROCFS': 'n',
     'CONFIG_NF_TABLES_BRIDGE': 'm', 'CONFIG_NFT_BRIDGE_META': 'm',
     'CONFIG_NFT_BRIDGE_REJECT': 'm', 'CONFIG_NF_CONNTRACK_BRIDGE': 'm',
     'CONFIG_NFT_TPROXY': 'm', 'CONFIG_NFT_SOCKET': 'm',
+    'CONFIG_NFT_COMPAT': 'm', 'CONFIG_NFT_CONNLIMIT': 'm',
+    'CONFIG_NFT_NUMGEN': 'm', 'CONFIG_NFT_OBJREF': 'm',
+    'CONFIG_NFT_QUEUE': 'm', 'CONFIG_NFT_QUOTA': 'm',
+    'CONFIG_NFT_REJECT_NETDEV': 'm', 'CONFIG_NFT_TUNNEL': 'm',
+    'CONFIG_NFT_HASH': 'm', 'CONFIG_NFT_FIB_NETDEV': 'm',
+    'CONFIG_NETFILTER_NETLINK_OSF': 'm', 'CONFIG_NFT_OSF': 'm',
+    'CONFIG_NFT_XFRM': 'm', 'CONFIG_NF_DUP_NETDEV': 'm',
+    'CONFIG_NFT_DUP_NETDEV': 'm', 'CONFIG_NFT_FWD_NETDEV': 'm',
+    'CONFIG_NFT_DUP_IPV4': 'm', 'CONFIG_NFT_DUP_IPV6': 'm',
     'CONFIG_BRIDGE_NETFILTER': 'n',
+    'CONFIG_NETFILTER_SYNPROXY': 'n', 'CONFIG_NFT_SYNPROXY': 'n',
 }
 HOST_CONFIG_PREFIXES = ('CONFIG_NF_CONNTRACK', 'CONFIG_NF_CT_', 'CONFIG_NF_NAT',
                         'CONFIG_NF_DEFRAG', 'CONFIG_NETFILTER_NETLINK',
                         'CONFIG_NETFILTER_SYNPROXY', 'CONFIG_NET_ACT_CT', 'CONFIG_NF_FLOW_TABLE')
-ALLOWED_MODULE_CONFIG = frozenset(('CONFIG_NF_FLOW_TABLE', 'CONFIG_NF_FLOW_TABLE_INET', 'CONFIG_NF_CONNTRACK_BRIDGE'))
+ALLOWED_MODULE_CONFIG = frozenset(('CONFIG_NF_FLOW_TABLE', 'CONFIG_NF_FLOW_TABLE_INET',
+                                   'CONFIG_NF_CONNTRACK_BRIDGE', 'CONFIG_NETFILTER_NETLINK_OSF'))
 LICENSES = frozenset(('EXPORT_SYMBOL', 'EXPORT_SYMBOL_GPL'))
 
 
@@ -153,7 +174,7 @@ def parse_version_records(data, context):
     return records
 
 
-def read_elf(path):
+def read_elf(path, base_btf=None):
     path = Path(path)
     # This invocation is deliberately mandatory even though parsing is local.
     run_tool(['llvm-readelf', '--file-header', str(path)])
@@ -236,7 +257,7 @@ def read_elf(path):
             raise VerificationError(f'{path}: malformed .modinfo entry') from error
         if not key:
             raise VerificationError(f'{path}: empty .modinfo key')
-        if key in ('import_ns', 'alias', 'firmware'):
+        if key in ('import_ns', 'alias', 'firmware', 'author'):
             modinfo.setdefault(key, []).append(value)
         else:
             if key in modinfo:
@@ -252,7 +273,7 @@ def read_elf(path):
             continue
         key, value = line.split(':', 1)
         key, value = key.strip(), value.strip()
-        if key in ('import_ns', 'alias', 'firmware'):
+        if key in ('import_ns', 'alias', 'firmware', 'author'):
             external_info.setdefault(key, []).append(value)
         elif key in external_info:
             raise VerificationError(f'{path}: duplicate modinfo output key {key}')
@@ -325,6 +346,8 @@ def read_elf(path):
     this_size = this_symbols[0]['size']
     if this_size != 1088 or this_section['row'][5] != 1088:
         raise VerificationError(f'{path}: struct module/__this_module must be 1088 bytes, got {this_size}/{this_section["row"][5]}')
+    if base_btf is not None and '.BTF.base' in sections:
+        raise VerificationError(f'{path}: unexpected .BTF.base section (unsupported by 6.1 kernel)')
     btf = sections.get('.BTF', {}).get('data')
     if btf:
         if len(btf) < 24:
@@ -335,7 +358,11 @@ def read_elf(path):
         end = hdr_len + str_off + str_len
         if hdr_len + type_off + type_len > len(btf) or end > len(btf):
             raise VerificationError(f'{path}: .BTF sections exceed section size')
-        run_tool(['bpftool', 'btf', 'dump', 'file', str(path), 'format', 'raw'])
+        cmd = ['bpftool', 'btf', 'dump', 'file', str(path)]
+        if base_btf is not None:
+            cmd += ['--base-btf', str(base_btf)]
+        cmd += ['format', 'raw']
+        run_tool(cmd)
     return ModuleELF(path=path,
                      header={'class': 64, 'endianness': 'little', 'type': 'REL', 'machine': 'AArch64'},
                      modinfo=modinfo, imports={}, versions=versions, exports=exports,
@@ -408,7 +435,7 @@ def topological_order(expected, graph):
     return order
 
 
-def verify_module_set(output, host_path, generated_path, dep_path, expected=EXPECTED_MODULES):
+def verify_module_set(output, host_path, generated_path, dep_path, expected=EXPECTED_MODULES, base_btf=None):
     failures, unverified = [], []
     output, host_path, generated_path, dep_path = map(Path, (output, host_path, generated_path, dep_path))
     try:
@@ -428,7 +455,7 @@ def verify_module_set(output, host_path, generated_path, dep_path, expected=EXPE
         if path.stem not in expected:
             continue
         try:
-            module = read_elf(path)
+            module = read_elf(path, base_btf=base_btf)
         except (OSError, VerificationError) as error:
             failures.append(str(error))
             continue
@@ -442,7 +469,9 @@ def verify_module_set(output, host_path, generated_path, dep_path, expected=EXPE
                'weak_undefined': sorted(module.weak_undefined),
                'version_count': len(module.versions), 'exports': module.exports,
                'kcfi_typeids': {name: f'0x{crc:08x}' for name, crc in sorted(module.kcfi.items())},
-               'btf_present': module.btf_present, 'depends': depends}
+               'btf_present': module.btf_present,
+               'btf_validated': bool(module.btf_present and base_btf is not None),
+               'depends': depends}
         module_rows.append((path.stem, row))
         if module.modinfo['name'] != path.stem:
             failures.append(f'{path.name}: .modinfo name is {module.modinfo["name"]!r}')
@@ -461,7 +490,10 @@ def verify_module_set(output, host_path, generated_path, dep_path, expected=EXPE
             failures.append(f'{path.name}: unexpected __versions record for {name}')
         if 'module_layout' in host and module.versions.get('module_layout') != host['module_layout']['crc']:
             failures.append(f'{path.name}: module_layout CRC mismatch')
-        if not module.btf_present:
+        if base_btf is not None:
+            if not module.btf_present:
+                failures.append(f'{path.name}: missing .BTF section (target BTF validation required)')
+        elif not module.btf_present:
             unverified.append(f'{path.name}: module BTF absent; loader tolerates this, but module type metadata is unverified')
         else:
             unverified.append(f'{path.name}: module BTF parses, but no original vmlinux ELF/base-linked type validation is available')
@@ -809,7 +841,8 @@ def verify_tree(root, expectations):
         failures.append(f'invalid build results: {error}')
     modules = verify_module_set(root / 'output/abi-port', root / 'inputs/Module.symvers',
                                 root / 'reports/abi-port-built-module-exports.symvers',
-                                root / 'output/abi-port/modules.dep', expectations.modules)
+                                root / 'output/abi-port/modules.dep', expectations.modules,
+                                base_btf=root / 'inputs/boot-image/target.btf')
     failures.extend(modules['failures'])
     unverified.extend(modules['unverified'])
     bindings = {}
@@ -877,6 +910,7 @@ def verify_tree(root, expectations):
         'inputs': inputs,
         'module_set': modules,
         'modules': modules['modules'],
+        'btf_validated_modules': sum(1 for m in modules['modules'] if m.get('btf_validated')),
         'dependencies': modules['dependencies'],
         'load_order': modules['load_order'],
         'layout': layout,
@@ -906,9 +940,11 @@ def markdown_report(report):
               '| Module | SHA256 | Imports | Exports | Versions | struct module | BTF |',
               '|---|---|---:|---:|---:|---:|---|']
     for module in modules:
+        btf_label = ('validated (target.btf)' if module.get('btf_validated')
+                     else ('present' if module['btf_present'] else 'absent / UNVERIFIED metadata'))
         lines.append(f'| {module["module"]}.ko | `{module["sha256"]}` | {len(module["strong_undefined"])} | '
                      f'{len(module["exports"])} | {module["version_count"]} | {module["this_module_size"]} | '
-                     f'{"present" if module["btf_present"] else "absent / UNVERIFIED metadata"} |')
+                     f'{btf_label} |')
     layouts = report.get('layout', {})
     lines += ['', '## Target BTF versus Kbuild/DWARF probe', '',
               '| Structure | Result | Target size | Probe size | Missing | Unexpected | Offset mismatches |',
@@ -962,7 +998,8 @@ def main(argv=None):
         }
         write_reports(root, report)
     print(f'objective_static={report["objective_static"]}; failures={len(report["failures"])}; '
-          f'observed_modules={len(report["modules"])}; unverified={len(report["unverified"])}')
+          f'observed_modules={len(report["modules"])}; btf={report.get("btf_validated_modules", 0)}/{len(report["modules"])}; '
+          f'unverified={len(report["unverified"])}')
     for failure in report['failures']:
         print('FAIL:', failure, file=sys.stderr)
     print(root / 'reports/abi-port-verification.json')

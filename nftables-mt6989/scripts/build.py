@@ -33,6 +33,10 @@ for key, value in b.parse_config((b.ROOT / 'configs/nftables.fragment').read_tex
 for key in ('CONFIG_DEBUG_INFO_BTF_MODULES', 'CONFIG_CFI_CLANG', 'CONFIG_MODVERSIONS', 'CONFIG_LTO_NONE'):
     if current.get(key) != 'y':
         sys.exit(f'ABI option missing: {key}')
+target_btf = b.ROOT / 'inputs/boot-image/target.btf'
+if not target_btf.is_file():
+    sys.exit(f'missing target BTF: {target_btf}')
+btf_flags = b.pahole_flags()
 exports = b.ROOT / 'reports/abi-port-built-module-exports.symvers'
 results = []
 output = b.ROOT / 'output/abi-port'
@@ -42,17 +46,20 @@ if any(output.iterdir()):
 exports.write_text('')
 (b.ROOT / 'reports/abi-port-build-results.json').write_text('[]\n')
 targets = [('net/netfilter', name) for name in (
-    'nf_tables', 'nft_ct', 'nft_nat', 'nft_chain_nat', 'nft_masq', 'nft_limit',
-    'nft_redir', 'nft_log', 'nft_fib', 'nft_reject')]
+    'nf_tables', 'nfnetlink_osf', 'nf_dup_netdev',
+    'nft_ct', 'nft_nat', 'nft_chain_nat', 'nft_masq', 'nft_limit',
+    'nft_redir', 'nft_log', 'nft_fib', 'nft_reject',
+    'nft_compat', 'nft_connlimit', 'nft_numgen', 'nft_objref',
+    'nft_queue', 'nft_quota', 'nft_tunnel', 'nft_hash', 'nft_osf',
+    'nft_xfrm', 'nft_tproxy', 'nft_socket',
+    'nft_dup_netdev', 'nft_fwd_netdev')]
 targets += [(f'net/{family}/netfilter', f'nft_{expr}_{family}')
-            for family in ('ipv4', 'ipv6') for expr in ('fib', 'reject')]
-targets += [('net/netfilter', 'nft_fib_inet'), ('net/netfilter', 'nft_reject_inet')]
+            for family in ('ipv4', 'ipv6') for expr in ('fib', 'reject', 'dup')]
 targets += [('net/netfilter', name) for name in (
+    'nft_fib_inet', 'nft_reject_inet', 'nft_fib_netdev', 'nft_reject_netdev',
     'nf_flow_table', 'nf_flow_table_inet', 'nft_flow_offload')]
 targets += [('net/bridge/netfilter', name) for name in (
     'nf_conntrack_bridge', 'nft_meta_bridge', 'nft_reject_bridge')]
-targets += [('net/netfilter', name) for name in (
-    'nft_tproxy', 'nft_socket')]
 for directory, name in targets:
     source = b.ABI_KERNEL / directory
     args = ['M=' + str(source), name + '.ko']
@@ -61,7 +68,9 @@ for directory, name in targets:
     code = b.run('build-' + name, b.make_command(out, *args), env=b.environment(), required=False)
     results.append({'module': name + '.ko', 'exit_code': code, 'source_directory': directory})
     if code == 0:
-        shutil.copyfile(source / (name + '.ko'), output / (name + '.ko'))
+        dst = output / (name + '.ko')
+        shutil.copyfile(source / (name + '.ko'), dst)
+        b.encode_module_btf(dst, target_btf, flags=btf_flags)
         # These are real modpost-generated exports, never substitutes for host CRCs.
         lines = (source / 'Module.symvers').read_text().splitlines(True)
         with exports.open('a') as stream:

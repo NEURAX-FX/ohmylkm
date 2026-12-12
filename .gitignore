@@ -1,6 +1,7 @@
 # ---- private / device-specific inputs (never publish) -----------------------
 # Original device kernel image and everything recovered from it.
 boot.img
+boot-*.img
 Module.symvers
 nftables-mt6989/inputs/Module.symvers
 nftables-mt6989/inputs/boot-image/

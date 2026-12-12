@@ -28,7 +28,7 @@ esac
 [ "${MODULES_DISABLED:-}" = "1" ] && fail "module loading globally disabled"
 
 # --- fixed load order -------------------------------------------------------
-ORDER="nf_tables nft_ct nft_nat nft_chain_nat nft_masq nft_limit nft_redir nft_log nft_fib nft_reject nft_fib_ipv4 nft_reject_ipv4 nft_fib_ipv6 nft_reject_ipv6 nft_reject_inet nft_fib_inet nf_flow_table nf_flow_table_inet nft_flow_offload nf_conntrack_bridge nft_meta_bridge nft_reject_bridge nft_tproxy nft_socket"
+ORDER="nf_tables nfnetlink_osf nf_dup_netdev nf_flow_table nf_conntrack_bridge nft_ct nft_nat nft_chain_nat nft_masq nft_limit nft_redir nft_log nft_fib nft_reject nft_compat nft_connlimit nft_numgen nft_objref nft_queue nft_quota nft_tunnel nft_hash nft_osf nft_xfrm nft_tproxy nft_socket nft_dup_netdev nft_fwd_netdev nft_fib_ipv4 nft_reject_ipv4 nft_dup_ipv4 nft_fib_ipv6 nft_reject_ipv6 nft_dup_ipv6 nft_fib_inet nft_reject_inet nft_fib_netdev nft_reject_netdev nf_flow_table_inet nft_flow_offload nft_meta_bridge nft_reject_bridge"
 
 echo "live release : $LIVE_RELEASE"
 echo "modules.dep  :"
@@ -41,7 +41,7 @@ done
 [ "$DRY" = 1 ] && { echo "dry run ok, no module loaded"; exit 0; }
 
 echo
-echo "This will load 24 kernel modules on the running phone."
+echo "This will load 42 kernel modules on the running phone."
 printf 'Type y to continue: '
 read ans
 [ "$ans" = "y" ] || { echo "aborted"; exit 1; }
@@ -53,5 +53,5 @@ done
 
 echo
 echo "Loaded modules:"
-cat /proc/modules | grep -E '^(nf_tables|nf_flow_table|nf_conntrack_bridge|nft_)' || true
+cat /proc/modules | grep -E '^(nf_tables|nf_flow_table|nf_conntrack_bridge|nf_dup_netdev|nfnetlink_osf|nft_)' || true
 echo "Done. No ruleset was installed and no network configuration was changed."

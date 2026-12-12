@@ -61,7 +61,8 @@ def preserve_host_config(original, modified):
                 'CONFIG_NF_DEFRAG', 'CONFIG_NETFILTER_NETLINK',
                 'CONFIG_NETFILTER_SYNPROXY', 'CONFIG_NET_ACT_CT', 'CONFIG_NF_FLOW_TABLE')
     for key in original.keys() | modified.keys():
-        if (key in ('CONFIG_NF_FLOW_TABLE', 'CONFIG_NF_FLOW_TABLE_INET', 'CONFIG_NF_CONNTRACK_BRIDGE') and
+        if (key in ('CONFIG_NF_FLOW_TABLE', 'CONFIG_NF_FLOW_TABLE_INET',
+                    'CONFIG_NF_CONNTRACK_BRIDGE', 'CONFIG_NETFILTER_NETLINK_OSF') and
                 original.get(key, 'n') == 'n' and modified.get(key, 'n') == 'm'):
             continue
         if key.startswith(prefixes) and original.get(key, 'n') != modified.get(key, 'n'):
@@ -303,6 +304,45 @@ def prepare_abi_port():
     require_hash(ABI_OUT / 'Module.symvers', MANIFEST['inputs']['Module.symvers'])
 
 
+def pahole_flags():
+    env = environment()
+    env['PAHOLE'] = str(WORK / 'host/usr/bin/pahole')
+    output = subprocess.check_output(
+        ['sh', str(ABI_KERNEL / 'scripts/pahole-flags.sh')],
+        env=env,
+        text=True,
+    )
+    return output.split()
+
+
+def encode_module_btf(ko_path, target_btf, flags=None):
+    """Encode split .BTF against target.btf and resolve BTF IDs."""
+    target_btf = Path(target_btf)
+    if not target_btf.is_file():
+        raise FileNotFoundError(f'missing target BTF: {target_btf}')
+    pahole = WORK / 'host/usr/bin/pahole'
+    objcopy = WORK / 'toolchain/bin/llvm-objcopy'
+    resolve_btfids = ABI_OUT / 'tools/bpf/resolve_btfids/resolve_btfids'
+    for tool in (pahole, objcopy, resolve_btfids):
+        if not tool.is_file():
+            raise FileNotFoundError(f'missing BTF tool: {tool}')
+    env = environment()
+    env['LLVM_OBJCOPY'] = str(objcopy)
+    if flags is None:
+        flags = pahole_flags()
+    subprocess.run(
+        [str(objcopy), '--remove-section=.BTF', '--remove-section=.BTF.base', str(ko_path)],
+        env=env, check=True,
+    )
+    subprocess.run(
+        [str(pahole), '-J', *flags, '--btf_base', str(target_btf), str(ko_path)],
+        env=env, check=True,
+    )
+    subprocess.run(
+        [str(resolve_btfids), '-b', str(target_btf), str(ko_path)],
+        env=env, check=True,
+    )
+
 def finalize_artifacts():
     """Build the host-interface probe and derive metadata from actual modules."""
     output = ROOT / 'output/abi-port'
@@ -343,9 +383,9 @@ def undefined_symbols(module):
 
 
 def kbuild_jobs():
-    value = os.environ.get('JOBS', '2')
-    if value not in ('1', '2'):
-        raise ValueError('JOBS must be 1 or 2 on this EL build host; got ' + repr(value))
+    value = os.environ.get('JOBS', '8')
+    if not value.isdigit() or not (1 <= int(value) <= 8):
+        raise ValueError('JOBS must be 1..8; got ' + repr(value))
     return value
 
 def make_command(out, *args):

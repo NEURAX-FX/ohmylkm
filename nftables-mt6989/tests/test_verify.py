@@ -300,6 +300,30 @@ class VerifierTests(unittest.TestCase):
         result = v.verify_inputs(root, manifest, expectations)
         self.assertTrue(any('byte-identical' in item for item in result['failures']))
 
+    def test_base_btf_requires_and_validates_split_btf(self):
+        base_btf = self.fixture.root / 'base.btf'
+        # Minimal valid BTF header with empty type section and NUL-terminated string section
+        minimal_btf = struct.pack('<HBBIIIII', 0xEB9F, 1, 0, 24, 0, 0, 0, 1) + b'\0'
+        base_btf.write_bytes(minimal_btf)
+        # Missing .BTF fails closed when base_btf is given
+        result = v.verify_module_set(self.fixture.output, self.fixture.host_path,
+                                     self.fixture.generated, self.fixture.modules_dep,
+                                     self.fixture.expected, base_btf=base_btf)
+        self.assertFailure(result, 'missing .BTF section')
+        # Valid split .BTF passes bpftool --base-btf with btf_validated=True and no BTF unverified warning
+        self.fixture.write_module('nf_tables', imports={'host_plain': HOST['host_plain'][0],
+                                                        'host_ns': HOST['host_ns'][0]},
+                                  exports={'nft_api': (0x11223344, True, '')},
+                                  kcfi={'nft_api': 0xA0B0C0D0}, btf=minimal_btf)
+        self.fixture.write_module('nft_ct', imports={'nft_api': 0x11223344},
+                                  depends=('nf_tables',), kcfi={'nft_api': 0xA0B0C0D0}, btf=minimal_btf)
+        ok = v.verify_module_set(self.fixture.output, self.fixture.host_path,
+                                 self.fixture.generated, self.fixture.modules_dep,
+                                 self.fixture.expected, base_btf=base_btf)
+        self.assertEqual(ok['objective_static'], 'pass', ok['failures'])
+        self.assertTrue(all(m['btf_validated'] for m in ok['modules']))
+        self.assertFalse(any('module BTF' in item for item in ok['unverified']))
+
 
 class FullTreeTests(unittest.TestCase):
     def test_verify_shell_returns_nonzero_and_writes_failure_report(self):
