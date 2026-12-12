@@ -37,7 +37,7 @@ fi
 
 # Topological dependency order verified against output/modules.dep:
 # shim (nft_gki_shim) -> core (nf_tables, nf_flow_table) -> common -> leaves.
-ORDER="nft_gki_shim nf_tables nft_ct nft_nat nft_chain_nat nft_masq nft_limit nft_redir nft_log nft_fib nft_reject nft_fib_ipv4 nft_reject_ipv4 nft_fib_ipv6 nft_reject_ipv6 nft_reject_inet nft_fib_inet nf_flow_table nf_flow_table_inet nft_flow_offload nft_tproxy nft_socket"
+ORDER="nft_gki_shim nf_tables nfnetlink_osf nf_dup_netdev nf_flow_table nft_ct nft_nat nft_chain_nat nft_masq nft_limit nft_redir nft_log nft_fib nft_reject nft_compat nft_connlimit nft_numgen nft_queue nft_quota nft_tunnel nft_hash nft_osf nft_xfrm nft_tproxy nft_socket nft_dup_netdev nft_fwd_netdev nft_fib_ipv4 nft_reject_ipv4 nft_dup_ipv4 nft_fib_ipv6 nft_reject_ipv6 nft_dup_ipv6 nft_fib_inet nft_reject_inet nft_fib_netdev nft_reject_netdev nf_flow_table_inet nft_flow_offload"
 
 DEPFILE="$KODIR/modules.dep"
 
@@ -80,7 +80,7 @@ done
 
 if [ "$fail" = 0 ]; then
   cat /proc/sys/kernel/random/boot_id > "$MARK" 2>/dev/null
-  log "all 22 modules loaded from $KODIR"
+  log "all 39 modules loaded from $KODIR"
 else
   log "one or more modules failed; check dmesg and $LOG"
 fi

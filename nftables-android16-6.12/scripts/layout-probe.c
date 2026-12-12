@@ -8,6 +8,11 @@
 #include <linux/cgroup.h>
 #include <net/sock.h>
 #include <linux/skbuff.h>
+#include <linux/netfilter/x_tables.h>
+#include <net/netfilter/nf_conntrack_count.h>
+#include <net/ip_tunnels.h>
+#include <net/xfrm.h>
+#include <net/netfilter/nf_queue.h>
 
 struct module probe_module;
 struct net probe_net;
@@ -24,3 +29,10 @@ struct nf_ip_net probe_nf_ip_net;
 struct cgroup probe_cgroup;
 struct sock probe_sock;
 struct sk_buff probe_sk_buff;
+struct xt_match probe_xt_match;
+struct xt_target probe_xt_target;
+struct xt_action_param probe_xt_action_param;
+struct nf_conncount_list probe_nf_conncount_list;
+struct ip_tunnel_info probe_ip_tunnel_info;
+struct xfrm_state probe_xfrm_state;
+struct nf_queue_entry probe_nf_queue_entry;

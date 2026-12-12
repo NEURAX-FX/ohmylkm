@@ -12,14 +12,14 @@ Magisk packaging and loader scripts.
 
 | Path | Purpose |
 |---|---|
-| `nftables-mt6989/` | Source-compatible nftables LKM project (24 modules) |
+| `nftables-mt6989/` | Source-compatible nftables LKM project (42 modules, full ABI-compatible nft subsystem) |
 | `nftables-mt6989/patches/` | Three required source patches (generation state, inet NAT, private software-flow state) |
 | `nftables-mt6989/configs/` | Kbuild configuration fragment |
 | `nftables-mt6989/scripts/` | Pinned build, probe and verification tooling |
 | `nftables-mt6989/tests/` | Regression tests for scripts and generated ELF metadata |
 | `nftables-mt6989/magisk/` | Magisk module source; `post-fs-data.sh` loads the modules |
 | `nftables-mt6989/load.sh` | Manual one-shot loader for adb/root shell |
-| `nftables-android16-6.12/` | Out-of-tree Android 16 6.12 (`6.12.76-4k`) DDK nftables LKM project (21 modules, boot-load & `/data/local/tmp` hot-load Magisk/KSU packaging) |
+| `nftables-android16-6.12/` | Out-of-tree Android 16 6.12 (`6.12.69-android16-6-4k`) DDK nftables LKM project (39 modules: `nft_gki_shim` + 38 nftables, boot-load & `/data/local/tmp` hot-load Magisk/KSU packaging) |
 | `mali-pidns-r44p1/` | Validated-callsite auxiliary LKM for Mali r44p1 context creation in PID namespaces; no GPU-module replacement (device validation pending) |
 | `vgem-mt6989/` | External DRM VGEM module for MT6989 with binary and timeline syncobj flags |
 | `storage-mt6989/` | NVMe target (loopback) and Btrfs external LKMs, built from the pinned source without patches |
@@ -49,13 +49,12 @@ packaging instructions. In short:
 ```sh
 export KERNEL_SOURCE=/path/to/android_kernel_oneplus_mt6989  # pinned commit
 cd nftables-mt6989
-JOBS=2 ./scripts/prepare.sh
-JOBS=2 ./scripts/build.sh
+JOBS=8 ./scripts/prepare.sh
+JOBS=8 ./scripts/build.sh    # needs inputs/boot-image/target.btf for split .BTF
 ./scripts/verify.sh          # needs the local target BTF/Image inputs
 ```
 
-Kbuild concurrency is deliberately capped at 2 on this project; `JOBS` may be
-`1` or `2` only.
+Kbuild concurrency defaults to 8 and is capped at 8 (`JOBS` 1–8).
 
 ## Hybridswap log suppression
 

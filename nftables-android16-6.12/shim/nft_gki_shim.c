@@ -52,6 +52,11 @@
 #include <net/netfilter/ipv6/nf_reject.h>
 #include <net/netfilter/nf_socket.h>
 #include <net/netfilter/nf_tproxy.h>
+#include <linux/ipv6.h>
+#include <linux/netfilter/x_tables.h>
+#include <net/netfilter/nf_conntrack_count.h>
+#include <net/netfilter/ipv4/nf_dup_ipv4.h>
+#include <net/netfilter/ipv6/nf_dup_ipv6.h>
 
 typedef unsigned long (*kallsyms_lookup_name_t)(const char *name);
 
@@ -142,6 +147,23 @@ static void (*p_security_secmark_refcount_inc)(void) __read_mostly;
 static int (*p_security_secmark_relabel_packet)(u32) __read_mostly;
 static u64 (*p_siphash_3u32)(const u32, const u32, const u32, const siphash_key_t *) __read_mostly;
 static bool (*p_skb_gso_validate_network_len)(const struct sk_buff *, unsigned int) __read_mostly;
+static u32 (*p___skb_get_hash_symmetric_net)(const struct net *, const struct sk_buff *) __read_mostly;
+static bool (*p_ipv6_mod_enabled)(void) __read_mostly;
+static int (*p_nf_conncount_add_skb)(struct net *, const struct sk_buff *, u16, struct nf_conncount_list *) __read_mostly;
+static void (*p_nf_conncount_cache_free)(struct nf_conncount_list *) __read_mostly;
+static bool (*p_nf_conncount_gc_list)(struct net *, struct nf_conncount_list *) __read_mostly;
+static void (*p_nf_conncount_list_init)(struct nf_conncount_list *) __read_mostly;
+static void (*p_nf_dup_ipv4)(struct net *, struct sk_buff *, unsigned int, const struct in_addr *, int) __read_mostly;
+static void (*p_nf_dup_ipv6)(struct net *, struct sk_buff *, unsigned int, const struct in6_addr *, int) __read_mostly;
+static struct sk_buff *(*p_nf_reject_skb_v4_tcp_reset)(struct net *, struct sk_buff *, const struct net_device *, int) __read_mostly;
+static struct sk_buff *(*p_nf_reject_skb_v4_unreach)(struct net *, struct sk_buff *, const struct net_device *, int, u8) __read_mostly;
+static struct sk_buff *(*p_nf_reject_skb_v6_tcp_reset)(struct net *, struct sk_buff *, const struct net_device *, int) __read_mostly;
+static struct sk_buff *(*p_nf_reject_skb_v6_unreach)(struct net *, struct sk_buff *, const struct net_device *, int, u8) __read_mostly;
+static int (*p_xt_check_match)(struct xt_mtchk_param *, unsigned int, u16, bool) __read_mostly;
+static int (*p_xt_check_target)(struct xt_tgchk_param *, unsigned int, u16, bool) __read_mostly;
+static int (*p_xt_find_revision)(u8, const char *, u8, int, int *) __read_mostly;
+static struct xt_match *(*p_xt_request_find_match)(u8, const char *, u8) __read_mostly;
+static struct xt_target *(*p_xt_request_find_target)(u8, const char *, u8) __read_mostly;
 
 /* Exported wrappers matching kernel header declarations */
 
@@ -655,6 +677,108 @@ bool skb_gso_validate_network_len(const struct sk_buff *skb, unsigned int mtu)
 }
 EXPORT_SYMBOL_GPL(skb_gso_validate_network_len);
 
+u32 __skb_get_hash_symmetric_net(const struct net *net, const struct sk_buff *skb)
+{
+	return p___skb_get_hash_symmetric_net(net, skb);
+}
+EXPORT_SYMBOL_GPL(__skb_get_hash_symmetric_net);
+
+bool ipv6_mod_enabled(void)
+{
+	return p_ipv6_mod_enabled();
+}
+EXPORT_SYMBOL_GPL(ipv6_mod_enabled);
+
+int nf_conncount_add_skb(struct net *net, const struct sk_buff *skb, u16 l3num, struct nf_conncount_list *list)
+{
+	return p_nf_conncount_add_skb(net, skb, l3num, list);
+}
+EXPORT_SYMBOL_GPL(nf_conncount_add_skb);
+
+void nf_conncount_cache_free(struct nf_conncount_list *list)
+{
+	p_nf_conncount_cache_free(list);
+}
+EXPORT_SYMBOL_GPL(nf_conncount_cache_free);
+
+bool nf_conncount_gc_list(struct net *net, struct nf_conncount_list *list)
+{
+	return p_nf_conncount_gc_list(net, list);
+}
+EXPORT_SYMBOL_GPL(nf_conncount_gc_list);
+
+void nf_conncount_list_init(struct nf_conncount_list *list)
+{
+	p_nf_conncount_list_init(list);
+}
+EXPORT_SYMBOL_GPL(nf_conncount_list_init);
+
+void nf_dup_ipv4(struct net *net, struct sk_buff *skb, unsigned int hooknum, const struct in_addr *gw, int oif)
+{
+	p_nf_dup_ipv4(net, skb, hooknum, gw, oif);
+}
+EXPORT_SYMBOL_GPL(nf_dup_ipv4);
+
+void nf_dup_ipv6(struct net *net, struct sk_buff *skb, unsigned int hooknum, const struct in6_addr *gw, int oif)
+{
+	p_nf_dup_ipv6(net, skb, hooknum, gw, oif);
+}
+EXPORT_SYMBOL_GPL(nf_dup_ipv6);
+
+struct sk_buff *nf_reject_skb_v4_tcp_reset(struct net *net, struct sk_buff *oldskb, const struct net_device *dev, int hook)
+{
+	return p_nf_reject_skb_v4_tcp_reset(net, oldskb, dev, hook);
+}
+EXPORT_SYMBOL_GPL(nf_reject_skb_v4_tcp_reset);
+
+struct sk_buff *nf_reject_skb_v4_unreach(struct net *net, struct sk_buff *oldskb, const struct net_device *dev, int hook, u8 code)
+{
+	return p_nf_reject_skb_v4_unreach(net, oldskb, dev, hook, code);
+}
+EXPORT_SYMBOL_GPL(nf_reject_skb_v4_unreach);
+
+struct sk_buff *nf_reject_skb_v6_tcp_reset(struct net *net, struct sk_buff *oldskb, const struct net_device *dev, int hook)
+{
+	return p_nf_reject_skb_v6_tcp_reset(net, oldskb, dev, hook);
+}
+EXPORT_SYMBOL_GPL(nf_reject_skb_v6_tcp_reset);
+
+struct sk_buff *nf_reject_skb_v6_unreach(struct net *net, struct sk_buff *oldskb, const struct net_device *dev, int hook, u8 code)
+{
+	return p_nf_reject_skb_v6_unreach(net, oldskb, dev, hook, code);
+}
+EXPORT_SYMBOL_GPL(nf_reject_skb_v6_unreach);
+
+int xt_check_match(struct xt_mtchk_param *par, unsigned int size, u16 proto, bool inv_proto)
+{
+	return p_xt_check_match(par, size, proto, inv_proto);
+}
+EXPORT_SYMBOL_GPL(xt_check_match);
+
+int xt_check_target(struct xt_tgchk_param *par, unsigned int size, u16 proto, bool inv_proto)
+{
+	return p_xt_check_target(par, size, proto, inv_proto);
+}
+EXPORT_SYMBOL_GPL(xt_check_target);
+
+int xt_find_revision(u8 af, const char *name, u8 revision, int target, int *err)
+{
+	return p_xt_find_revision(af, name, revision, target, err);
+}
+EXPORT_SYMBOL_GPL(xt_find_revision);
+
+struct xt_match *xt_request_find_match(u8 af, const char *name, u8 revision)
+{
+	return p_xt_request_find_match(af, name, revision);
+}
+EXPORT_SYMBOL_GPL(xt_request_find_match);
+
+struct xt_target *xt_request_find_target(u8 af, const char *name, u8 revision)
+{
+	return p_xt_request_find_target(af, name, revision);
+}
+EXPORT_SYMBOL_GPL(xt_request_find_target);
+
 struct shim_entry {
 	const char *name;
 	void **slot;
@@ -747,6 +871,23 @@ static const struct shim_entry shim_table[] = {
 	SHIM_FN(security_secmark_relabel_packet),
 	SHIM_FN(siphash_3u32),
 	SHIM_FN(skb_gso_validate_network_len),
+	SHIM_FN(__skb_get_hash_symmetric_net),
+	SHIM_FN(ipv6_mod_enabled),
+	SHIM_FN(nf_conncount_add_skb),
+	SHIM_FN(nf_conncount_cache_free),
+	SHIM_FN(nf_conncount_gc_list),
+	SHIM_FN(nf_conncount_list_init),
+	SHIM_FN(nf_dup_ipv4),
+	SHIM_FN(nf_dup_ipv6),
+	SHIM_FN(nf_reject_skb_v4_tcp_reset),
+	SHIM_FN(nf_reject_skb_v4_unreach),
+	SHIM_FN(nf_reject_skb_v6_tcp_reset),
+	SHIM_FN(nf_reject_skb_v6_unreach),
+	SHIM_FN(xt_check_match),
+	SHIM_FN(xt_check_target),
+	SHIM_FN(xt_find_revision),
+	SHIM_FN(xt_request_find_match),
+	SHIM_FN(xt_request_find_target),
 };
 
 static int __init nft_gki_shim_init(void)

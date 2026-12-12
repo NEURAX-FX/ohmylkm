@@ -45,7 +45,10 @@ BASE_PATCHES = (
     '0002-nft-chain-nat-inet-family-ops-adapter.patch',
     '0003-flowtable-private-pernet-host-abi.patch',
 )
-SHIM_PATCH = '0004-audit-enabled-indirect-for-gki-shim.patch'
+SHIM_PATCHES = (
+    '0004-audit-enabled-indirect-for-gki-shim.patch',
+    '0005-align-6.12.69-conncount-and-nf-queue-abi.patch',
+)
 
 BASE_SHADOW_HEADERS = (
     'include/net/net_namespace.h',
@@ -56,6 +59,8 @@ BASE_SHADOW_HEADERS = (
 )
 SHIM_SHADOW_HEADERS = (
     'include/linux/audit.h',
+    'include/net/netfilter/nf_conntrack_count.h',
+    'include/net/netfilter/nf_queue.h',
 )
 
 NF_TABLES_OBJS = (
@@ -76,15 +81,19 @@ NF_FLOW_TABLE_OBJS = (
 )
 
 NETFILTER_SINGLE_MODS = (
+    'nfnetlink_osf', 'nf_dup_netdev',
     'nft_ct', 'nft_nat', 'nft_chain_nat', 'nft_masq', 'nft_limit',
     'nft_redir', 'nft_log', 'nft_fib', 'nft_reject',
-    'nft_fib_inet', 'nft_reject_inet',
+    'nft_compat', 'nft_connlimit', 'nft_numgen',
+    'nft_queue', 'nft_quota', 'nft_tunnel', 'nft_hash', 'nft_osf',
+    'nft_xfrm', 'nft_tproxy', 'nft_socket',
+    'nft_dup_netdev', 'nft_fwd_netdev',
+    'nft_fib_inet', 'nft_reject_inet', 'nft_fib_netdev', 'nft_reject_netdev',
     'nf_flow_table_inet', 'nft_flow_offload',
-    'nft_tproxy', 'nft_socket',
 )
 
-IPV4_MODS = ('nft_fib_ipv4', 'nft_reject_ipv4')
-IPV6_MODS = ('nft_fib_ipv6', 'nft_reject_ipv6')
+IPV4_MODS = ('nft_fib_ipv4', 'nft_reject_ipv4', 'nft_dup_ipv4')
+IPV6_MODS = ('nft_fib_ipv6', 'nft_reject_ipv6', 'nft_dup_ipv6')
 
 EXTRA_NETFILTER_HEADERS = (
     'nft_set_pipapo.h',
@@ -123,6 +132,23 @@ NFT_CONFIG_H = """#ifndef _NFT_OUT_OF_TREE_CONFIG_H
 #define CONFIG_NFT_FLOW_OFFLOAD_MODULE 1
 #define CONFIG_NFT_TPROXY_MODULE 1
 #define CONFIG_NFT_SOCKET_MODULE 1
+#define CONFIG_NFT_COMPAT_MODULE 1
+#define CONFIG_NFT_CONNLIMIT_MODULE 1
+#define CONFIG_NFT_NUMGEN_MODULE 1
+#define CONFIG_NFT_QUEUE_MODULE 1
+#define CONFIG_NFT_QUOTA_MODULE 1
+#define CONFIG_NFT_REJECT_NETDEV_MODULE 1
+#define CONFIG_NFT_TUNNEL_MODULE 1
+#define CONFIG_NFT_HASH_MODULE 1
+#define CONFIG_NFT_FIB_NETDEV_MODULE 1
+#define CONFIG_NETFILTER_NETLINK_OSF_MODULE 1
+#define CONFIG_NFT_OSF_MODULE 1
+#define CONFIG_NFT_XFRM_MODULE 1
+#define CONFIG_NF_DUP_NETDEV_MODULE 1
+#define CONFIG_NFT_DUP_NETDEV_MODULE 1
+#define CONFIG_NFT_FWD_NETDEV_MODULE 1
+#define CONFIG_NFT_DUP_IPV4_MODULE 1
+#define CONFIG_NFT_DUP_IPV6_MODULE 1
 #endif
 """
 
@@ -242,7 +268,7 @@ def stage_sources(src_dir, real_mode, target_release):
     patches = list(BASE_PATCHES)
     if real_mode:
         shadow_headers.extend(SHIM_SHADOW_HEADERS)
-        patches.append(SHIM_PATCH)
+        patches.extend(SHIM_PATCHES)
 
     files_to_copy = list(shadow_headers)
     for obj in NF_TABLES_OBJS + NF_FLOW_TABLE_OBJS:

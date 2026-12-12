@@ -45,12 +45,17 @@ DDK_KDIR = DDK_ROOT / 'kdir' / DDK_TARGET
 DDK_CLANG = Path(os.environ.get('DDK_CLANG', str(DDK_ROOT / 'clang' / 'clang-r536225')))
 
 BASE_MODULES = (
-    'nf_tables', 'nft_ct', 'nft_nat', 'nft_chain_nat', 'nft_masq', 'nft_limit',
+    'nf_tables', 'nfnetlink_osf', 'nf_dup_netdev',
+    'nft_ct', 'nft_nat', 'nft_chain_nat', 'nft_masq', 'nft_limit',
     'nft_redir', 'nft_log', 'nft_fib', 'nft_reject',
-    'nft_fib_ipv4', 'nft_reject_ipv4', 'nft_fib_ipv6', 'nft_reject_ipv6',
-    'nft_fib_inet', 'nft_reject_inet',
+    'nft_compat', 'nft_connlimit', 'nft_numgen',
+    'nft_queue', 'nft_quota', 'nft_tunnel', 'nft_hash', 'nft_osf',
+    'nft_xfrm', 'nft_tproxy', 'nft_socket',
+    'nft_dup_netdev', 'nft_fwd_netdev',
+    'nft_fib_ipv4', 'nft_reject_ipv4', 'nft_dup_ipv4',
+    'nft_fib_ipv6', 'nft_reject_ipv6', 'nft_dup_ipv6',
+    'nft_fib_inet', 'nft_reject_inet', 'nft_fib_netdev', 'nft_reject_netdev',
     'nf_flow_table', 'nf_flow_table_inet', 'nft_flow_offload',
-    'nft_tproxy', 'nft_socket',
 )
 FORBIDDEN_IMPORTS = frozenset(('nf_nat_inet_register_fn', 'nf_nat_inet_unregister_fn'))
 REQUIRED_LAYOUTS = (
@@ -58,6 +63,9 @@ REQUIRED_LAYOUTS = (
     'nf_conntrack_net', 'nf_ct_ext', 'nf_hook_state', 'nf_hook_ops',
     'nf_tcp_net', 'nf_udp_net', 'nf_ip_net',
     'cgroup', 'sock', 'sk_buff',
+    'xt_match', 'xt_target', 'xt_action_param',
+    'nf_conncount_list', 'ip_tunnel_info', 'xfrm_state',
+    'nf_queue_entry',
 )
 
 
