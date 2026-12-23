@@ -1,0 +1,6 @@
+work/
+output/
+reports/
+*.ko
+__pycache__/
+*.pyc

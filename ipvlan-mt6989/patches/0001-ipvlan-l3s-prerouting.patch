@@ -1,0 +1,87 @@
+--- a/ipvlan_l3s.c
++++ b/ipvlan_l3s.c
+@@ -37,3 +37,6 @@
+-static struct sk_buff *ipvlan_l3_rcv(struct net_device *dev,
+-				     struct sk_buff *skb, u16 proto)
++/* L3S passes RX on the lower device. Route after normal PREROUTING
++ * processing, but defer changing skb->dev to the upstream LOCAL_IN hook.
++ */
++static unsigned int ipvlan_l3s_nf_prerouting(void *priv, struct sk_buff *skb,
++					     const struct nf_hook_state *state)
+ {
+@@ -43,2 +46,2 @@
+-	addr = ipvlan_skb_to_addr(skb, dev);
++	addr = ipvlan_skb_to_addr(skb, skb->dev);
+ 	if (!addr)
+@@ -47,4 +50,4 @@
+ 	sdev = addr->master->dev;
+-	switch (proto) {
+-	case AF_INET:
++	switch (state->pf) {
++	case NFPROTO_IPV4:
+ 	{
+@@ -54,2 +57,3 @@
++		skb_dst_drop(skb);
+ 		err = ip_route_input_noref(skb, ip4h->daddr, ip4h->saddr,
+ 					   ip4h->tos, sdev);
+@@ -60,3 +64,3 @@
+ #if IS_ENABLED(CONFIG_IPV6)
+-	case AF_INET6:
++	case NFPROTO_IPV6:
+ 	{
+@@ -85,8 +89,4 @@
+ out:
+-	return skb;
++	return NF_ACCEPT;
+ }
+-
+-static const struct l3mdev_ops ipvl_l3mdev_ops = {
+-	.l3mdev_l3_rcv = ipvlan_l3_rcv,
+-};
+ 
+@@ -115,3 +115,17 @@
+ static const struct nf_hook_ops ipvl_nfops[] = {
++	{
++		.hook     = ipvlan_l3s_nf_prerouting,
++		.pf       = NFPROTO_IPV4,
++		.hooknum  = NF_INET_PRE_ROUTING,
++		.priority = INT_MAX,
++	},
++#if IS_ENABLED(CONFIG_IPV6)
++	{
++		.hook     = ipvlan_l3s_nf_prerouting,
++		.pf       = NFPROTO_IPV6,
++		.hooknum  = NF_INET_PRE_ROUTING,
++		.priority = INT_MAX,
++	},
++#endif
+ 	{
+ 		.hook     = ipvlan_nf_input,
+@@ -203,26 +217,11 @@
+ int ipvlan_l3s_register(struct ipvl_port *port)
+ {
+-	struct net_device *dev = port->dev;
+-	int ret;
+-
+ 	ASSERT_RTNL();
+-
+-	ret = ipvlan_register_nf_hook(read_pnet(&port->pnet));
+-	if (!ret) {
+-		dev->l3mdev_ops = &ipvl_l3mdev_ops;
+-		dev->priv_flags |= IFF_L3MDEV_RX_HANDLER;
+-	}
+-
+-	return ret;
++	return ipvlan_register_nf_hook(read_pnet(&port->pnet));
+ }
+ 
+ void ipvlan_l3s_unregister(struct ipvl_port *port)
+ {
+-	struct net_device *dev = port->dev;
+-
+ 	ASSERT_RTNL();
+-
+-	dev->priv_flags &= ~IFF_L3MDEV_RX_HANDLER;
+ 	ipvlan_unregister_nf_hook(read_pnet(&port->pnet));
+-	dev->l3mdev_ops = NULL;
+ }
