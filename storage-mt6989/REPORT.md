@@ -1,12 +1,12 @@
 # storage-mt6989 构建与验证记录
 
-日期：2026-12-01。本记录绑定下方列出的二进制；重新构建后必须重新核对哈希。
+本记录绑定下方列出的二进制；重新构建后必须重新核对哈希。
 
 ## 交付物（storage-mt6989/output/）
 
 | 模块 | 大小 | SHA256 |
 |---|---|---|
-| btrfs.ko | 28,888,040 | `21a56720baff55fe27bbd9ce3399aea50d3f8e876119d4e27bbe6ce050688266` |
+| btrfs.ko | 28,910,200 | `cacced1c453d6f7701f27d693cfd16cdbfc1d44a4063bde2ac91ad4167ff10e4` |
 | nvmet.ko | 2,398,032 | `04b83d9c561d17cb0cff6b303af20dc7d1c58251b3e92010388ce2033a321c66` |
 | nvme-loop.ko | 505,928 | `8c3321319348f8c1cf336f0f347417b7787dacf2c8844bbfd2274a4b7ce84614` |
 | nvme-fabrics.ko | 493,296 | `8cd997c4374683222277c292614cc9f98cba2ba9fef2fadb0e18f7dd9693ec65` |
@@ -20,17 +20,19 @@ vermagic（全部一致）：`6.1.115-android14-oki-xiaoxiaow SMP preempt mod_un
 ## 来源
 
 - 驱动源码：`nftables-mt6989/work/kernel-abi-port`（上游 OnePlusOSS 固定提交
-  `b1ea2c8ce2ef0f73927a593aa450f88143e3584a`），含一处有意修改，见
+  `b1ea2c8ce2ef0f73927a593aa450f88143e3584a`）。`patches/btrfs/` 为有序的
+  22 个内核补丁，支持带等级的 defrag、文件及目录压缩属性和 ZSTD 负等级。
+  NVMe target 的改动见
   `patches/nvmet-buf-wasync.patch`：`nvmet_file_execute_rw()` 的
   IOCB_NOWAIT 快速路径原先只检查 `FMODE_NOWAIT`，而 F2FS 只设置该标志、
   不设置 `FMODE_BUF_WASYNC`，缓存写入在 `generic_write_checks_count()`
   处被以 -EINVAL 拒绝并最终表现为块设备 EIO。现按读写方向分别要求
   `FMODE_BUF_RASYNC`（读）与 `FMODE_BUF_WASYNC`（写），不满足时走
   `buffered_io_wq` 阻塞路径；直接 I/O、FUA、Flush、Discard 路径不变。
-- 宿主证据：根目录 `boot.img`（SHA256 `a7eb0490…5132106`）解出的内核与
-  `nftables-mt6989/inputs/boot-image/Image`（`7fd80080…0b6c126f`）完全一致；
-  根目录 `Module.symvers` 与 `inputs/Module.symvers` 一致；镜像内嵌 IKCONFIG
-  与 `inputs/target.config` 逐行一致。宿主镜像即本机构建所针对的内核。
+- 静态验证证据：`nftables-mt6989/work/boot-recovery/` 下的 `Image` 和
+  `target.config`，以及 `nftables-mt6989/inputs/Module.symvers`。三者均与
+  存储验证器固定哈希一致。当前 `inputs/boot-image/Image` 和 `inputs/target.config`
+  来自不同构建，不能替代验证器指定的镜像和配置。
 
 ## 配置
 
@@ -56,6 +58,8 @@ CONFIG_BTRFS_FS_POSIX_ACL=y
 |---|---|
 | prepare（scripts/config + olddefconfig + 漂移闸门 + modules_prepare） | 通过 |
 | 8 个模块全部链接成功（依赖序 M= 构建，KBUILD_EXTRA_SYMBOLS 串联） | 通过 |
+| Btrfs 逐补丁 ARM64 模块编译、链接与 modpost | 22/22 |
+| Linux 6.1.115 x86_64 QEMU：比较 defrag、属性与挂载等级的编码数据，验证继承、重新挂载、标志修改和只读文件系统检查 | 通过 |
 | 静态验证：858 个导入全部有提供者；866 个 CRC 全部与提供者一致 | 通过 |
 | vermagic 与宿主 Image 内唯一 vermagic 字符串相等 | 通过 |
 | modinfo depends 与实际使用提供者一致；4 条 softdep 全部有归宿 | 通过 |
@@ -64,8 +68,8 @@ CONFIG_BTRFS_FS_POSIX_ACL=y
 
 ## 限制
 
-- 静态检查不是实机运行保证。未加载任何模块，未在设备上验证 NVMe target 或
-  Btrfs 功能。
+- QEMU 使用应用同一组补丁的上游 6.1.115 内核，不是加载 MT6989 模块。
+  未在目标设备上验证本次 Btrfs 构建。
 - 模块无 `.BTF` 节（宿主无 `vmlinux` ELF）。
 - 加载需要 vermagic、modversions、签名与 SELinux 策略全部匹配；禁止强制加载
   不匹配的模块。

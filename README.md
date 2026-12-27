@@ -22,7 +22,7 @@ Magisk packaging and loader scripts.
 | `nftables-android16-6.12/` | Out-of-tree Android 16 6.12 (`6.12.69-android16-6-4k`) DDK nftables LKM project (39 modules: `nft_gki_shim` + 38 nftables, boot-load & `/data/local/tmp` hot-load Magisk/KSU packaging) |
 | `mali-pidns-r44p1/` | Validated-callsite auxiliary LKM for Mali r44p1 context creation in PID namespaces; no GPU-module replacement (device validation pending) |
 | `vgem-mt6989/` | External DRM VGEM module for MT6989 with binary and timeline syncobj flags |
-| `storage-mt6989/` | NVMe target (loopback) and Btrfs external LKMs, built from the pinned source without patches |
+| `storage-mt6989/` | NVMe target (loopback) and Btrfs external LKMs with buffered I/O fixes and per-inode compression levels |
 | `ipvlan-mt6989/` | Out-of-tree `tap.ko`, `ipvlan.ko` (L2/L3 and experimental L3S), and `ipvtap.ko` for MT6989 6.1.115 with split BTF |
 | `hybridswap-zram-mt6989/` | External LKM for the built-in Hybridswap loglevel getter and tagged printk calls |
 

@@ -6,10 +6,8 @@ Racing) host kernel, built from the same pinned upstream source snapshot that
 
 The host kernel was built with `CONFIG_NVME_TARGET=n` and `CONFIG_BTRFS_FS=n`.
 Enabling them changes **no** struct layout in core kernel code (unlike
-`NF_TABLES`, which shifted `struct net`), so the sources are built unmodified —
-no patch is required.
-
-One deviation from the pinned snapshot is applied before building:
+`NF_TABLES`, which shifted `struct net`). Apply the storage patches to the
+pinned snapshot before building.
 `patches/nvmet-buf-wasync.patch` restricts the buffered-I/O `IOCB_NOWAIT`
 fast path in `nvmet_file_execute_rw()` to files that also advertise
 `FMODE_BUF_RASYNC` (reads) / `FMODE_BUF_WASYNC` (writes).  Filesystems that
@@ -17,6 +15,26 @@ set only `FMODE_NOWAIT` (F2FS) previously took the fast path and then failed
 the buffered NOWAIT write inside `generic_write_checks_count()` with
 `-EINVAL`, which surfaced as EIO on the block device; they now use the
 blocking `buffered_io_wq` path.
+
+## Btrfs compression levels
+
+`patches/btrfs/` is an ordered kernel patch series. It includes signed ZSTD
+levels (-15 through 15), the upstream defrag range ABI and incompat flag fix,
+and the [six v6 RESEND property patches](https://lore-kernel.gnuweeb.org/linux-btrfs/20261203101904.204251-1-koray.fra%40gmail.com/).
+No new on-disk fields or feature bits are required.
+
+```sh
+btrfs filesystem defrag -czstd -L 15 /path/to/file
+btrfs property set /path/to/directory compression zstd:15
+btrfs property set /path/to/file compression zstd:-5
+```
+
+Defrag selects the level for that rewrite only. A property applies to future
+writes and is inherited by new children, not existing files. A bare algorithm
+inherits the mount level only for the same algorithm; `zstd:0` selects the
+ZSTD default (3). Mount and property numeric levels are clamped; the defrag
+ioctl rejects out-of-range levels. A property value alone does not prove an
+older kernel applied the level.
 
 ## Modules
 
@@ -44,14 +62,29 @@ snapshot, prepared host config). The build never touches
 `nftables-mt6989/work/build-abi-port` or the source snapshot; it uses its own
 output tree `nftables-mt6989/work/build-storage/`.
 
+To add the Btrfs changes to a prepared storage source tree, run from the
+repository root before building. Skip the loop if already applied. The NVMe
+fix is independent; the build scripts do not apply either patch set.
+
 ```sh
+K=nftables-mt6989/work/kernel-abi-port
+for p in storage-mt6989/patches/btrfs/*.patch; do
+    patch -d "$K" -p1 < "$p" || exit 1
+done
 JOBS=2 storage-mt6989/scripts/prepare.sh   # one-time: isolated build-storage tree
 JOBS=2 storage-mt6989/scripts/build.sh     # build all 8 modules into storage-mt6989/output/
 ./storage-mt6989/scripts/verify.sh         # static verification against the host kernel
 python3 storage-mt6989/tests/test_verify.py  # negative tests for the verifier
 ```
 
-The scripts never load a module or touch a device.
+The scripts never load a module or touch a device. If `inputs/boot-image/`
+holds a different build, point the verifier at the matching pinned recovery
+files instead of changing its hash checks:
+
+```sh
+R=nftables-mt6989/work/boot-recovery
+storage-mt6989/scripts/verify.sh --image "$R/Image" --host-config "$R/target.config"
+```
 
 ## How it works
 
