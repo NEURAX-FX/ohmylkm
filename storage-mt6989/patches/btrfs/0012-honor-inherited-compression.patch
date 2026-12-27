@@ -1,0 +1,95 @@
+From: Filipe Manana <fdmanana@suse.com>
+Date: Mon, 2 Nov 2026 18:55:35 +0000
+Subject: [PATCH] btrfs: don't propagate nodatacow mount option on files with inherited compression
+
+If we set the compression property on a directory and the filesystem was
+mounted with the nodatacow option, then when creating a file under that
+directory we get both the compression and nodatacow attributes set on the
+file. These are incompatible attributes as compression requires COW.
+
+This has a couple unexpected behaviours:
+
+1) If later a user sets another attribute on the file, like immutability
+   or append writing mode for example, the chattr command will fail with
+   -EINVAL since we in the setattr callback (btrfs_fileattr_set()) we do
+   some validation, through a call to check_fsflags(), that rejects having
+   both the nodatacow and compression flags set.
+
+   I.e, doing a simple:
+
+     $ chattr +i file
+     /usr/bin/chattr: Invalid argument while setting flags on file
+
+2) The file ends up not being compressed, which is unexpected since the
+   compression attribute set on a directory/file should have precedence
+   over the global nodatacow mount option.
+
+Example reproducer:
+
+   $ cat test.sh
+   #!/bin/bash
+
+   DEV=/dev/sdi
+   MNT=/mnt/sdi
+
+   mkfs.btrfs -f $DEV
+   mount -o nodatacow $DEV $MNT
+
+  # Create a directory with the compression attribute, so that all files
+  # created under it inherit the compression attribute.
+  mkdir $MNT/dir
+  chattr +c $MNT/dir
+
+  # Now create a file with some data inside the directory.
+  xfs_io -f -c "pwrite 0 128K" $MNT/dir/foo
+
+  # Now try to make the file immutable, it should work.
+  chattr +i $MNT/dir/foo
+
+  umount $MNT
+
+  # Check the file has a compressed extent. It should have since
+  # despite the fs being mounted with nodatacow, the directory has
+  # the compression flag set and so that should take priority and
+  # it's what makes sense.
+  btrfs inspect-internal dump-tree -t 5 $DEV | grep -A 5 'EXTENT_DATA 0'
+
+Running it:
+
+  $ ./test.sh
+  (...)
+  chattr: Invalid argument while setting flags on /mnt/sdi/dir/foo
+        item 11 key (258 EXTENT_DATA 0) itemoff 15529 itemsize 53
+             generation 9 type 1 (regular)
+             extent data disk byte 13631488 nr 131072
+             extent data offset 0 nr 131072 ram 131072
+             extent compression 0 (none)
+             extent encryption 0
+
+Fix this by updating btrfs_create_new_inode() to not apply the mount
+options nodatacow and nodatasum on a file that has inherited compression
+from its parent directory.
+
+A test case will follow soon for fstests.
+
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: 356217202a30e58b02c49c1027874a13e011c822
+---
+diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
+index 3cdf0073267bb12820ea7bcfb3544c2b8974aca3..e050938af73b2d2151ad9f2659025b224eb51205 100644
+--- a/fs/btrfs/inode.c
++++ b/fs/btrfs/inode.c
+@@ -6484,7 +6484,8 @@ int btrfs_create_new_inode(struct btrfs_trans_handle *trans,
+ 	if (!args->subvol)
+ 		btrfs_inherit_iflags(inode, dir);
+ 
+-	if (S_ISREG(inode->i_mode)) {
++	/* Inherited compression takes precedence over nodatacow/nodatasum. */
++	if (S_ISREG(inode->i_mode) && !(BTRFS_I(inode)->flags & BTRFS_INODE_COMPRESS)) {
+ 		if (btrfs_test_opt(fs_info, NODATASUM))
+ 			BTRFS_I(inode)->flags |= BTRFS_INODE_NODATASUM;
+ 		if (btrfs_test_opt(fs_info, NODATACOW))
