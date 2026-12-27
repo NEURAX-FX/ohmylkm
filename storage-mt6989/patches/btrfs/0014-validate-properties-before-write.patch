@@ -1,0 +1,53 @@
+From: Filipe Manana <fdmanana@suse.com>
+Date: Mon, 8 Jun 2026 11:33:53 +0100
+Subject: [PATCH] btrfs: validate properties before setting them
+
+We set the xattr and then attempt to apply the property. If the apply
+fails we then attempt to delete the xattr to avoid an inconsistency.
+However we don't verify if the deletion succeed, so if it fails we
+leave an inconsistency between the state in the btree and the in-memory
+inode.
+
+Address this by validating first if we can apply the property, then set
+the xattr, then apply the property, and this last step should not fail
+since the validation succeeded before - assert that it does not fail but
+leave code to attempt to delete the xattr if it happens, and then abort
+the transaction only if the xattr delete failed.
+
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: cf1afec09e9f004a62c54c471863209ed249fca7
+---
+diff --git a/fs/btrfs/props.c b/fs/btrfs/props.c
+index 055a631276ce110300cfbbb5c911e9dc9368fb70..6a433ec25ebba8f0ef6ea9fbcb652ce4a4e1aa2f 100644
+--- a/fs/btrfs/props.c
++++ b/fs/btrfs/props.c
+@@ -120,14 +120,22 @@ int btrfs_set_prop(struct btrfs_trans_handle *trans, struct inode *inode,
+ 		return ret;
+ 	}
+ 
++	ret = handler->validate(BTRFS_I(inode), value, value_len);
++	if (ret)
++		return ret;
+ 	ret = btrfs_setxattr(trans, inode, handler->xattr_name, value,
+ 			     value_len, flags);
+ 	if (ret)
+ 		return ret;
+ 	ret = handler->apply(inode, value, value_len);
+-	if (ret) {
+-		btrfs_setxattr(trans, inode, handler->xattr_name, NULL,
+-			       0, flags);
++	/* Validation succeeded, so application should not fail. */
++	ASSERT(ret == 0);
++	if (unlikely(ret)) {
++		int ret2;
++
++		ret2 = btrfs_setxattr(trans, inode, handler->xattr_name, NULL, 0, flags);
++		if (unlikely(ret2))
++			btrfs_abort_transaction(trans, ret2);
+ 		return ret;
+ 	}
+ 
