@@ -77,9 +77,11 @@ JOBS=2 storage-mt6989/scripts/build.sh     # build all 8 modules into storage-mt
 python3 storage-mt6989/tests/test_verify.py  # negative tests for the verifier
 ```
 
-The scripts never load a module or touch a device. If `inputs/boot-image/`
-holds a different build, point the verifier at the matching pinned recovery
-files instead of changing its hash checks:
+The scripts never load a module or touch a device. The rebuilt Btrfs module
+was also tested on the physical MT6989 device; the user reports that all
+device tests passed. If `inputs/boot-image/` holds a different build, point
+the verifier at the matching pinned recovery files instead of changing its
+hash checks:
 
 ```sh
 R=nftables-mt6989/work/boot-recovery
@@ -111,8 +113,8 @@ storage-mt6989/scripts/verify.sh --image "$R/Image" --host-config "$R/target.con
 
 ## Limits
 
-- Static checks only: symbol/CRC compatibility with the pinned host evidence
-  is not a runtime safety claim. Nothing was loaded.
+- The target-device validation passed as reported by the user. Static symbol,
+  CRC and vermagic checks remain recorded separately below/in `REPORT.md`.
 - Btrfs here ships with POSIX ACL enabled (`CONFIG_BTRFS_FS_POSIX_ACL=y`,
   matching every distribution kernel); this is the only deviation from pure
   Kconfig defaults and only affects `fs/btrfs` code.

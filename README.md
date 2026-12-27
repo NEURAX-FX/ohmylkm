@@ -25,6 +25,8 @@ Magisk packaging and loader scripts.
 | `storage-mt6989/` | NVMe target (loopback) and Btrfs external LKMs with buffered I/O fixes and per-inode compression levels |
 | `ipvlan-mt6989/` | Out-of-tree `tap.ko`, `ipvlan.ko` (L2/L3 and experimental L3S), and `ipvtap.ko` for MT6989 6.1.115 with split BTF |
 | `hybridswap-zram-mt6989/` | External LKM for the built-in Hybridswap loglevel getter and tagged printk calls |
+| `linux-apfs-mt6989/` | APFS module build and artifacts |
+| `zfs-mt6989/` | OpenZFS module build, patch and artifacts |
 
 ## Not included
 

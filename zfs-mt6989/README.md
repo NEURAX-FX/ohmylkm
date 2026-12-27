@@ -3,8 +3,8 @@
 OpenZFS 2.4.99 kernel modules (`spl.ko`, `zfs.ko`) for the MT6989 (OnePlus Ace
 5 Racing) host kernel, built from upstream `openzfs/zfs` master commit
 `17d3768` ("zinject: count matches and injections atomically") with one local
-change: `zfs-mt6989-gpl-license.patch` (applied to the clone at
-`../zfs/`).
+change: [`zfs-mt6989-gpl-license.patch`](patches/zfs-mt6989-gpl-license.patch)
+(applied to the clone at `../zfs/`).
 
 ## Artifacts (`output/`)
 

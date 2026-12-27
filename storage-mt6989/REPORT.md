@@ -60,6 +60,7 @@ CONFIG_BTRFS_FS_POSIX_ACL=y
 | 8 个模块全部链接成功（依赖序 M= 构建，KBUILD_EXTRA_SYMBOLS 串联） | 通过 |
 | Btrfs 逐补丁 ARM64 模块编译、链接与 modpost | 22/22 |
 | Linux 6.1.115 x86_64 QEMU：比较 defrag、属性与挂载等级的编码数据，验证继承、重新挂载、标志修改和只读文件系统检查 | 通过 |
+| MT6989 物理设备：用户报告本次 Btrfs 全部实机测试通过 | 通过 |
 | 静态验证：858 个导入全部有提供者；866 个 CRC 全部与提供者一致 | 通过 |
 | vermagic 与宿主 Image 内唯一 vermagic 字符串相等 | 通过 |
 | modinfo depends 与实际使用提供者一致；4 条 softdep 全部有归宿 | 通过 |
@@ -68,8 +69,8 @@ CONFIG_BTRFS_FS_POSIX_ACL=y
 
 ## 限制
 
-- QEMU 使用应用同一组补丁的上游 6.1.115 内核，不是加载 MT6989 模块。
-  未在目标设备上验证本次 Btrfs 构建。
+- QEMU 使用应用同一组补丁的上游 6.1.115 内核；物理设备测试由用户在
+  MT6989 实机完成并报告全部通过。
 - 模块无 `.BTF` 节（宿主无 `vmlinux` ELF）。
 - 加载需要 vermagic、modversions、签名与 SELinux 策略全部匹配；禁止强制加载
   不匹配的模块。

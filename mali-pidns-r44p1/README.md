@@ -6,6 +6,8 @@ v1.1 新增可选 `dump_guard=1`：在准确的 `kbasep_csf_sync_kcpu_dump_locke
 
 **设备证据：用户报告原 v1.0 PID 修复正常工作；随后报告 Fence timeout 的原厂 KCPU dump 内 `BRK #0x5512` 崩溃。新 v1.1 dump guard 仅完成本地编译/行为检查，尚未由用户在设备验证。** 本地保存构建配置仍为 `CONFIG_PID_NS=n`，不能从前版成功外推新 guard 的硬件安全或其他内核的 ABI；禁止强制加载。需保留准确运行内核的配置、生成头文件、编译器和 `Module.symvers`，vermagic 相同不足以证明 ABI 一致。
 
+完整设备修复补丁归档于 [`patches/mali-pidns-r44p1.patch`](patches/mali-pidns-r44p1.patch)。
+
 ## 文件
 
 | 文件 | 用途 |
