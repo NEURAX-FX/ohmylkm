@@ -1,0 +1,69 @@
+From: koraynilay <koray.fra@gmail.com>
+Date: Thu, 3 Dec 2026 11:19:02 +0100
+Subject: [PATCH] btrfs: support inheritance for per-inode compression levels
+
+Change prop_handler's extract() signature to take an output buffer and
+its length. This allows for the algo:level string to be generated
+dynamically, but now the caller is in charge of managing that buffer
+memory. Before this patch prop_compression_extract() would return only
+the address of statically compiled string without being able to add the
+level, now it concatenates the level to that statically compiled string.
+
+This signature change is fine because the only currently supported prop
+is compression, so there is only 1 extract() function.
+
+Assisted-by: Gemini:3.1-pro antigravity-cli-1.1.5
+Signed-off-by: koraynilay <koray.fra@gmail.com>
+
+Link: https://lore.kernel.org/linux-btrfs/20261203101904.204251-5-koray.fra@gmail.com/
+---
+diff --git a/fs/btrfs/props.c b/fs/btrfs/props.c
+index 7c6ab000dec19556b9f0c5b01628db9a177e5ba6..d00055c928cdfb13b5c99594a848097f64838445 100644
+--- a/fs/btrfs/props.c
++++ b/fs/btrfs/props.c
+@@ -29,7 +29,7 @@ struct prop_handler {
+ 	int (*validate)(const struct btrfs_inode *inode, const char *value,
+ 			size_t len);
+ 	int (*apply)(struct inode *inode, const char *value, size_t len);
+-	const char *(*extract)(struct inode *inode);
++	const char *(*extract)(struct inode *inode, char *buf, size_t len);
+ 	bool (*ignore)(const struct btrfs_inode *inode);
+ 	int inheritable;
+ };
+@@ -410,12 +410,18 @@ static bool prop_compression_ignore(const struct btrfs_inode *inode)
+ 	return false;
+ }
+ 
+-static const char *prop_compression_extract(struct inode *inode)
++static const char *prop_compression_extract(struct inode *inode, char *buf, size_t len)
+ {
+ 	switch (BTRFS_I(inode)->prop_compress) {
+ 	case BTRFS_COMPRESS_ZLIB:
+ 	case BTRFS_COMPRESS_LZO:
+ 	case BTRFS_COMPRESS_ZSTD:
++		if (BTRFS_I(inode)->prop_compress_level) {
++			snprintf(buf, len, "%s:%d",
++				 btrfs_compress_type2str(BTRFS_I(inode)->prop_compress),
++				 BTRFS_I(inode)->prop_compress_level);
++			return buf;
++		}
+ 		return btrfs_compress_type2str(BTRFS_I(inode)->prop_compress);
+ 	default:
+ 		break;
+@@ -452,6 +458,7 @@ int btrfs_inode_inherit_props(struct btrfs_trans_handle *trans,
+ 		const struct prop_handler *h = &prop_handlers[i];
+ 		const char *value;
+ 		u64 num_bytes = 0;
++		char buf[BTRFS_COMPRESS_PROP_MAX_LEN];
+ 
+ 		if (!h->inheritable)
+ 			continue;
+@@ -459,7 +466,7 @@ int btrfs_inode_inherit_props(struct btrfs_trans_handle *trans,
+ 		if (h->ignore(BTRFS_I(inode)))
+ 			continue;
+ 
+-		value = h->extract(parent);
++		value = h->extract(parent, buf, sizeof(buf));
+ 		if (!value)
+ 			continue;
+ 
