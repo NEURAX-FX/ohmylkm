@@ -1,0 +1,306 @@
+From: Qu Wenruo <wqu@suse.com>
+Date: Wed, 11 Nov 2026 14:56:22 +1030
+Subject: [PATCH] btrfs: zstd: use a dedicated hidden max level workspace
+
+zstd_get_workspace() relies on one max level workspace being hidden from
+the reclaim LRU list, so that after a failed allocation under memory
+pressure there is always a max level workspace to wait for.
+
+But which workspace is hidden is decided on every put, by checking whether
+idle_ws[max] is empty, and that can go wrong. A max level workspace can
+sit on the LRU list, e.g. W2 that was put while W1 was already idle at the
+max level. Then:
+
+ Task A (level 1)                     Task B (level 15)
+ zstd_get_workspace()
+ \-zstd_find_workspace()
+   |-pops W2 from idle_ws[max]
+   \-req_level = 1, W2 stays on LRU
+                                      zstd_get_workspace()
+                                      \-zstd_find_workspace()
+                                        \-pops W1, idle_ws[max] is empty
+ zstd_put_workspace(W2)
+ |-clip_level(req_level) != level
+ | ^^^ skips the LRU update
+ \-adds W2 back to idle_ws[max]
+                                      zstd_put_workspace(W1)
+                                      |-idle_ws[max] is not empty
+                                      | ^^^ no longer hidden
+                                      \-adds W1 to the LRU list
+
+Now both max level workspaces are on the LRU list, and
+zstd_reclaim_timer_fn() frees both of them. A later allocation failure in
+zstd_get_workspace() then waits forever for a max level workspace that
+doesn't exist, as only putting a max level workspace wakes the waiters.
+
+Fix this by recording the hidden workspace in a dedicated member,
+zwsm->hidden_ws. It is preallocated at init time, never changes, and is
+never added to the LRU list. Every other workspace, including other max
+level ones, goes through the regular LRU path and can be reclaimed.
+
+This means failing to preallocate that workspace now fails the zstd
+workspace manager initialization, instead of just a warning, so the
+hidden workspace is always there.
+
+Fixes: 3f93aef535c8 ("btrfs: add zstd compression level support")
+Link: https://sashiko.dev/#/map/240622
+Reviewed-by: Filipe Manana <fdmanana@suse.com>
+Signed-off-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: 136148b3e4bf92eb3f003677216bdbd7fbad3ff3
+
+[MT6989 6.1] The manager is global. Allocate the reserve before other workspaces
+and unwind sysfs if allocation fails. Name the size class index explicitly.
+---
+diff --git a/fs/btrfs/compression.c b/fs/btrfs/compression.c
+index e5d3d450dfb425c0daa6fdf3d9384148b17416d7..e56b7bdb57a174030db030986b3a2444264e8283 100644
+--- a/fs/btrfs/compression.c
++++ b/fs/btrfs/compression.c
+@@ -1238,12 +1238,16 @@ int btrfs_decompress(int type, unsigned char *data_in, struct page *dest_page,
+ 	return ret;
+ }
+ 
+-void __init btrfs_init_compress(void)
++int __init btrfs_init_compress(void)
+ {
++	int ret = zstd_init_workspace_manager();
++
++	if (ret)
++		return ret;
+ 	btrfs_init_workspace_manager(BTRFS_COMPRESS_NONE);
+ 	btrfs_init_workspace_manager(BTRFS_COMPRESS_ZLIB);
+ 	btrfs_init_workspace_manager(BTRFS_COMPRESS_LZO);
+-	zstd_init_workspace_manager();
++	return 0;
+ }
+ 
+ void __cold btrfs_exit_compress(void)
+diff --git a/fs/btrfs/compression.h b/fs/btrfs/compression.h
+index a3f1c155ebde880125f18bf6260043154eaa718d..7ee175a73535d56b6fcc18fdd7c75405a382da08 100644
+--- a/fs/btrfs/compression.h
++++ b/fs/btrfs/compression.h
+@@ -67,7 +67,7 @@ struct compressed_bio {
+ 	};
+ };
+ 
+-void __init btrfs_init_compress(void);
++int __init btrfs_init_compress(void);
+ void __cold btrfs_exit_compress(void);
+ 
+ int btrfs_compress_pages(unsigned int type, int level, struct address_space *mapping,
+@@ -163,7 +163,7 @@ int zstd_decompress_bio(struct list_head *ws, struct compressed_bio *cb);
+ int zstd_decompress(struct list_head *ws, unsigned char *data_in,
+ 		struct page *dest_page, unsigned long start_byte, size_t srclen,
+ 		size_t destlen);
+-void zstd_init_workspace_manager(void);
++int zstd_init_workspace_manager(void);
+ void zstd_cleanup_workspace_manager(void);
+ struct list_head *zstd_alloc_workspace(int level);
+ void zstd_free_workspace(struct list_head *ws);
+diff --git a/fs/btrfs/super.c b/fs/btrfs/super.c
+index e46845aec25f8f23650e56002e8fe3611cc88c3f..de6066b9b374adbdc0b6f9b36f3db9683991543e 100644
+--- a/fs/btrfs/super.c
++++ b/fs/btrfs/super.c
+@@ -2743,7 +2743,9 @@ static int __init init_btrfs_fs(void)
+ 	if (err)
+ 		return err;
+ 
+-	btrfs_init_compress();
++	err = btrfs_init_compress();
++	if (err)
++		goto free_sysfs;
+ 
+ 	err = btrfs_init_cachep();
+ 	if (err)
+@@ -2825,6 +2827,7 @@ free_cachep:
+ 	btrfs_destroy_cachep();
+ free_compress:
+ 	btrfs_exit_compress();
++free_sysfs:
+ 	btrfs_exit_sysfs();
+ 
+ 	return err;
+diff --git a/fs/btrfs/zstd.c b/fs/btrfs/zstd.c
+index b5115c31f9013bcb621456441fd9208c1585b59d..ee179ce3c5efa588cb7660d132e830d5be647abb 100644
+--- a/fs/btrfs/zstd.c
++++ b/fs/btrfs/zstd.c
+@@ -29,8 +29,7 @@
+ /* 307s to avoid pathologically clashing with transaction commit */
+ #define ZSTD_BTRFS_RECLAIM_JIFFIES (307 * HZ)
+ 
+-static zstd_parameters zstd_get_btrfs_parameters(int level,
+-						 size_t src_len)
++static zstd_parameters zstd_get_btrfs_parameters(int level, size_t src_len)
+ {
+ 	zstd_parameters params = zstd_get_params(level, src_len);
+ 
+@@ -44,8 +43,8 @@ struct workspace {
+ 	void *mem;
+ 	size_t size;
+ 	char *buf;
+-	int level;
+-	int req_level;
++	int index;		/* Zero-based workspace size class */
++	int req_level;		/* Signed compression level, 0 while idle */
+ 	unsigned long last_used; /* jiffies */
+ 	struct list_head list;
+ 	struct list_head lru_list;
+@@ -78,6 +77,8 @@ struct zstd_workspace_manager {
+ 	spinlock_t lock;
+ 	struct list_head lru_list;
+ 	struct list_head idle_ws[ZSTD_BTRFS_MAX_LEVEL];
++	/* One maximum-size workspace is never put on the reclaim LRU. */
++	struct workspace *hidden_ws;
+ 	unsigned long active_map;
+ 	wait_queue_head_t wait;
+ 	struct timer_list timer;
+@@ -92,7 +93,8 @@ static inline struct workspace *list_to_workspace(struct list_head *list)
+ 	return container_of(list, struct workspace, list);
+ }
+ 
+-static inline int clip_level(int level)
++/* Fast modes share the level 1 size class, not its compression parameters. */
++static inline int zstd_ws_index(int level)
+ {
+ 	return max(0, level - 1);
+ }
+@@ -122,7 +124,7 @@ static void zstd_reclaim_timer_fn(struct timer_list *timer)
+ 	list_for_each_prev_safe(pos, next, &wsm.lru_list) {
+ 		struct workspace *victim = container_of(pos, struct workspace,
+ 							lru_list);
+-		int level;
++		int index;
+ 
+ 		if (time_after(victim->last_used, reclaim_threshold))
+ 			break;
+@@ -131,14 +133,13 @@ static void zstd_reclaim_timer_fn(struct timer_list *timer)
+ 		if (victim->req_level)
+ 			continue;
+ 
+-		level = victim->level;
++		index = victim->index;
+ 		list_del(&victim->lru_list);
+ 		list_del(&victim->list);
+ 		zstd_free_workspace(&victim->list);
+ 
+-		if (list_empty(&wsm.idle_ws[level]))
+-			clear_bit(level, &wsm.active_map);
+-
++		if (list_empty(&wsm.idle_ws[index]))
++			clear_bit(index, &wsm.active_map);
+ 	}
+ 
+ 	if (!list_empty(&wsm.lru_list))
+@@ -170,11 +171,11 @@ static void zstd_calc_ws_mem_sizes(void)
+ 		params = zstd_get_btrfs_parameters(level, ZSTD_BTRFS_MAX_INPUT);
+ 		level_size = zstd_cstream_workspace_bound(&params.cParams);
+ 		max_size = max_t(size_t, max_size, level_size);
+-		zstd_ws_mem_sizes[clip_level(level)] = max_size;
++		zstd_ws_mem_sizes[zstd_ws_index(level)] = max_size;
+ 	}
+ }
+ 
+-void zstd_init_workspace_manager(void)
++int zstd_init_workspace_manager(void)
+ {
+ 	struct list_head *ws;
+ 	int i;
+@@ -191,13 +192,11 @@ void zstd_init_workspace_manager(void)
+ 		INIT_LIST_HEAD(&wsm.idle_ws[i]);
+ 
+ 	ws = zstd_alloc_workspace(ZSTD_BTRFS_MAX_LEVEL);
+-	if (IS_ERR(ws)) {
+-		pr_warn(
+-		"BTRFS: cannot preallocate zstd compression workspace\n");
+-	} else {
+-		set_bit(ZSTD_BTRFS_MAX_LEVEL - 1, &wsm.active_map);
+-		list_add(ws, &wsm.idle_ws[ZSTD_BTRFS_MAX_LEVEL - 1]);
+-	}
++	if (IS_ERR(ws))
++		return PTR_ERR(ws);
++	wsm.hidden_ws = list_to_workspace(ws);
++	zstd_put_workspace(ws);
++	return 0;
+ }
+ 
+ void zstd_cleanup_workspace_manager(void)
+@@ -215,6 +214,8 @@ void zstd_cleanup_workspace_manager(void)
+ 			zstd_free_workspace(&workspace->list);
+ 		}
+ 	}
++	wsm.hidden_ws = NULL;
++	wsm.active_map = 0;
+ 	spin_unlock_bh(&wsm.lock);
+ 
+ 	del_timer_sync(&wsm.timer);
+@@ -235,7 +236,7 @@ static struct list_head *zstd_find_workspace(int level)
+ {
+ 	struct list_head *ws;
+ 	struct workspace *workspace;
+-	int i = clip_level(level);
++	int i = zstd_ws_index(level);
+ 
+ 	spin_lock_bh(&wsm.lock);
+ 	for_each_set_bit_from(i, &wsm.active_map, ZSTD_BTRFS_MAX_LEVEL) {
+@@ -245,8 +246,8 @@ static struct list_head *zstd_find_workspace(int level)
+ 			list_del_init(ws);
+ 			/* keep its place if it's a lower level using this */
+ 			workspace->req_level = level;
+-			if (clip_level(level) == workspace->level)
+-				list_del(&workspace->lru_list);
++			if (zstd_ws_index(level) == workspace->index)
++				list_del_init(&workspace->lru_list);
+ 			if (list_empty(&wsm.idle_ws[i]))
+ 				clear_bit(i, &wsm.active_map);
+ 			spin_unlock_bh(&wsm.lock);
+@@ -316,27 +317,21 @@ again:
+ void zstd_put_workspace(struct list_head *ws)
+ {
+ 	struct workspace *workspace = list_to_workspace(ws);
+-	const bool max_level = workspace->level == clip_level(ZSTD_BTRFS_MAX_LEVEL);
++	const int index = workspace->index;
++	const bool max_level = index == zstd_ws_index(ZSTD_BTRFS_MAX_LEVEL);
+ 
+ 	spin_lock_bh(&wsm.lock);
+ 
+-	/* A node is only taken off the lru if we are the corresponding level */
+-	if (clip_level(workspace->req_level) == workspace->level) {
+-		/* Hide a max level workspace from reclaim */
+-		if (workspace->level == ZSTD_BTRFS_MAX_LEVEL - 1 &&
+-		    list_empty(&wsm.idle_ws[ZSTD_BTRFS_MAX_LEVEL - 1])) {
+-			INIT_LIST_HEAD(&workspace->lru_list);
+-		} else {
+-			workspace->last_used = jiffies;
+-			list_add(&workspace->lru_list, &wsm.lru_list);
+-			if (!timer_pending(&wsm.timer))
+-				mod_timer(&wsm.timer,
+-					  jiffies + ZSTD_BTRFS_RECLAIM_JIFFIES);
+-		}
++	/* Borrowed larger workspaces retain their place on the LRU. */
++	if (workspace != wsm.hidden_ws && zstd_ws_index(workspace->req_level) == index) {
++		workspace->last_used = jiffies;
++		list_add(&workspace->lru_list, &wsm.lru_list);
++		if (!timer_pending(&wsm.timer))
++			mod_timer(&wsm.timer, jiffies + ZSTD_BTRFS_RECLAIM_JIFFIES);
+ 	}
+ 
+-	set_bit(workspace->level, &wsm.active_map);
+-	list_add(&workspace->list, &wsm.idle_ws[workspace->level]);
++	set_bit(index, &wsm.active_map);
++	list_add(&workspace->list, &wsm.idle_ws[index]);
+ 	workspace->req_level = 0;
+ 
+ 	spin_unlock_bh(&wsm.lock);
+@@ -363,9 +358,8 @@ struct list_head *zstd_alloc_workspace(int level)
+ 	if (!workspace)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	/* Use level 1 workspace size for all the fast mode negative levels. */
+-	workspace->size = zstd_ws_mem_sizes[clip_level(level)];
+-	workspace->level = clip_level(level);
++	workspace->index = zstd_ws_index(level);
++	workspace->size = zstd_ws_mem_sizes[workspace->index];
+ 	workspace->req_level = level;
+ 	workspace->last_used = jiffies;
+ 	workspace->mem = kvmalloc(workspace->size, GFP_KERNEL);
