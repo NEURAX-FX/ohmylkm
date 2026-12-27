@@ -1,0 +1,78 @@
+From: koraynilay <koray.fra@gmail.com>
+Date: Thu, 3 Dec 2026 11:19:03 +0100
+Subject: [PATCH] btrfs: add btrfs_compress_typelevel2str() helper
+
+Add the type:level equivalent of btrfs_compress_type2str() and use it
+in prop_compression_extract() .
+
+Signed-off-by: koraynilay <koray.fra@gmail.com>
+
+Link: https://lore.kernel.org/linux-btrfs/20261203101904.204251-6-koray.fra@gmail.com/
+---
+diff --git a/fs/btrfs/compression.c b/fs/btrfs/compression.c
+index 3c7e2258bdf8cf63906a6f091a8f5d54750363cb..03fa3524919239e618c32ae113544bf1d6524b0e 100644
+--- a/fs/btrfs/compression.c
++++ b/fs/btrfs/compression.c
+@@ -51,6 +51,19 @@ const char* btrfs_compress_type2str(enum btrfs_compression_type type)
+ 	return NULL;
+ }
+ 
++const char *btrfs_compress_typelevel2str(enum btrfs_compression_type type,
++					 int level, char *buf, size_t len)
++{
++	const char *name = btrfs_compress_type2str(type);
++
++	if (!name || !*name)
++		return NULL;
++	if (!level)
++		return name;
++	snprintf(buf, len, "%s:%d", name, level);
++	return buf;
++}
++
+ /* The property parser supplies a bounded, NUL-terminated value. */
+ bool btrfs_compress_is_valid_type(const char *str)
+ {
+diff --git a/fs/btrfs/compression.h b/fs/btrfs/compression.h
+index 9eb27ea10230234465abee609addece9723d4e99..8a08e58f90ba9c8332fe5ea3969e44c4449df342 100644
+--- a/fs/btrfs/compression.h
++++ b/fs/btrfs/compression.h
+@@ -133,6 +133,8 @@ extern const struct btrfs_compress_op btrfs_lzo_compress;
+ extern const struct btrfs_compress_op btrfs_zstd_compress;
+ 
+ const char* btrfs_compress_type2str(enum btrfs_compression_type type);
++const char *btrfs_compress_typelevel2str(enum btrfs_compression_type type,
++					 int level, char *buf, size_t len);
+ bool btrfs_compress_is_valid_type(const char *str);
+ 
+ int btrfs_compress_heuristic(struct inode *inode, u64 start, u64 end);
+diff --git a/fs/btrfs/props.c b/fs/btrfs/props.c
+index d00055c928cdfb13b5c99594a848097f64838445..1a624b78c9705a9df99ab4067c7a4bbc7ecac110 100644
+--- a/fs/btrfs/props.c
++++ b/fs/btrfs/props.c
+@@ -412,22 +412,9 @@ static bool prop_compression_ignore(const struct btrfs_inode *inode)
+ 
+ static const char *prop_compression_extract(struct inode *inode, char *buf, size_t len)
+ {
+-	switch (BTRFS_I(inode)->prop_compress) {
+-	case BTRFS_COMPRESS_ZLIB:
+-	case BTRFS_COMPRESS_LZO:
+-	case BTRFS_COMPRESS_ZSTD:
+-		if (BTRFS_I(inode)->prop_compress_level) {
+-			snprintf(buf, len, "%s:%d",
+-				 btrfs_compress_type2str(BTRFS_I(inode)->prop_compress),
+-				 BTRFS_I(inode)->prop_compress_level);
+-			return buf;
+-		}
+-		return btrfs_compress_type2str(BTRFS_I(inode)->prop_compress);
+-	default:
+-		break;
+-	}
+-
+-	return NULL;
++	return btrfs_compress_typelevel2str(BTRFS_I(inode)->prop_compress,
++					    BTRFS_I(inode)->prop_compress_level,
++					    buf, len);
+ }
+ 
+ static struct prop_handler prop_handlers[] = {
