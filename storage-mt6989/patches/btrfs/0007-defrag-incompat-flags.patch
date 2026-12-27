@@ -1,0 +1,52 @@
+From: Shao Mingyin <shao.mingyin@zte.com.cn>
+Date: Tue, 8 Dec 2026 19:57:39 +0800
+Subject: [PATCH] btrfs: defrag: set the compression incompat flags with a compression level
+
+BTRFS_IOC_DEFRAG_RANGE takes a compression type and a compression level
+(commit fc5c0c582587 ("btrfs: defrag: extend ioctl to accept compression
+levels")).  Both are stored in the same 32-bit union member of struct
+btrfs_ioctl_defrag_range_args, with the level in the second byte.
+
+btrfs_defrag_file() decodes them into the local compress_type and
+compress_level and uses those for the rewrite, but the code that sets
+the incompat feature after a successful defrag still compares
+range->compress_type against BTRFS_COMPRESS_LZO and
+BTRFS_COMPRESS_ZSTD.  With a level the union value is type | level << 8,
+so the comparison never matches and btrfs_set_fs_incompat() is not
+called.
+
+A filesystem can then contain ZSTD compressed extents without
+BTRFS_FEATURE_INCOMPAT_COMPRESS_ZSTD, for example after "btrfs
+filesystem defrag -c zstd:9" on a filesystem that was not mounted with a
+compression option.  The superblock feature set no longer describes the
+extents, which user space (dump-super, sysfs features) and non-Linux
+btrfs readers rely on.
+
+Compare the decoded compress_type, as the rest of the function does.
+
+Fixes: fc5c0c582587 ("btrfs: defrag: extend ioctl to accept compression levels")
+Cc: stable@vger.kernel.org # 6.15+
+Signed-off-by: Shao Mingyin <shao.mingyin@zte.com.cn>
+Reviewed-by: Filipe Manana <fdmanana@suse.com>
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: 3dd74f565364e098c2d30a1050e2aeeec95139ad
+Link: https://lists.openwall.net/linux-kernel/2026/12/08/1301
+---
+diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
+index f1d9286b55ca7886304a8fcd43a8b75aea93cff6..5be226113306bcc4bee2b41c71fe0a1400b27c11 100644
+--- a/fs/btrfs/ioctl.c
++++ b/fs/btrfs/ioctl.c
+@@ -1942,9 +1942,9 @@ int btrfs_defrag_file(struct inode *inode, struct file_ra_state *ra,
+ 				     &BTRFS_I(inode)->runtime_flags))
+ 				filemap_flush(inode->i_mapping);
+ 		}
+-		if (range->compress_type == BTRFS_COMPRESS_LZO)
++		if (compress_type == BTRFS_COMPRESS_LZO)
+ 			btrfs_set_fs_incompat(fs_info, COMPRESS_LZO);
+-		else if (range->compress_type == BTRFS_COMPRESS_ZSTD)
++		else if (compress_type == BTRFS_COMPRESS_ZSTD)
+ 			btrfs_set_fs_incompat(fs_info, COMPRESS_ZSTD);
+ 		ret = sectors_defragged;
+ 	}
