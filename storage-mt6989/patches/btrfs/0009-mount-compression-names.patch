@@ -1,0 +1,71 @@
+From: Daniel Vacek <neelx@suse.com>
+Date: Mon, 2 Jun 2025 17:53:19 +0200
+Subject: [PATCH] btrfs: harden parsing of compression mount options
+
+Btrfs happily but incorrectly accepts the `-o compress=zlib+foo` and similar
+options with any random suffix.
+
+Fix that by explicitly checking the end of the strings.
+
+Signed-off-by: Daniel Vacek <neelx@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: 3f093ccb95f30f95b7c6014d1f0b6847299190c2
+---
+diff --git a/fs/btrfs/super.c b/fs/btrfs/super.c
+index de6066b9b374adbdc0b6f9b36f3db9683991543e..7a929cb26edec86b4cc068cf20a44ae5e50caa0b 100644
+--- a/fs/btrfs/super.c
++++ b/fs/btrfs/super.c
+@@ -614,6 +614,14 @@ out:
+ 	return ret;
+ }
+ 
++static bool btrfs_match_compress_type(const char *string, const char *type, bool may_have_level)
++{
++	const int len = strlen(type);
++
++	return (strncmp(string, type, len) == 0) &&
++		((may_have_level && string[len] == ':') || string[len] == '\0');
++}
++
+ /*
+  * Regular mount options parser.  Everything that is needed only when
+  * reading in a new superblock is parsed here.
+@@ -721,7 +729,7 @@ int btrfs_parse_options(struct btrfs_fs_info *info, char *options,
+ 			saved_compress_level = info->compress_level;
+ 			if (token == Opt_compress ||
+ 			    token == Opt_compress_force ||
+-			    strncmp(args[0].from, "zlib", 4) == 0) {
++			    btrfs_match_compress_type(args[0].from, "zlib", true)) {
+ 				compress_type = "zlib";
+ 
+ 				info->compress_type = BTRFS_COMPRESS_ZLIB;
+@@ -741,7 +749,7 @@ int btrfs_parse_options(struct btrfs_fs_info *info, char *options,
+ 				btrfs_clear_opt(info->mount_opt, NODATACOW);
+ 				btrfs_clear_opt(info->mount_opt, NODATASUM);
+ 				no_compress = 0;
+-			} else if (strncmp(args[0].from, "lzo", 3) == 0) {
++			} else if (btrfs_match_compress_type(args[0].from, "lzo", false)) {
+ 				compress_type = "lzo";
+ 				info->compress_type = BTRFS_COMPRESS_LZO;
+ 				info->compress_level = 0;
+@@ -750,7 +758,7 @@ int btrfs_parse_options(struct btrfs_fs_info *info, char *options,
+ 				btrfs_clear_opt(info->mount_opt, NODATASUM);
+ 				btrfs_set_fs_incompat(info, COMPRESS_LZO);
+ 				no_compress = 0;
+-			} else if (strncmp(args[0].from, "zstd", 4) == 0) {
++			} else if (btrfs_match_compress_type(args[0].from, "zstd", true)) {
+ 				compress_type = "zstd";
+ 				info->compress_type = BTRFS_COMPRESS_ZSTD;
+ 				info->compress_level =
+@@ -762,7 +770,8 @@ int btrfs_parse_options(struct btrfs_fs_info *info, char *options,
+ 				btrfs_clear_opt(info->mount_opt, NODATASUM);
+ 				btrfs_set_fs_incompat(info, COMPRESS_ZSTD);
+ 				no_compress = 0;
+-			} else if (strncmp(args[0].from, "no", 2) == 0) {
++			} else if (btrfs_match_compress_type(args[0].from, "no", false) ||
++				   btrfs_match_compress_type(args[0].from, "none", false)) {
+ 				compress_type = "no";
+ 				info->compress_level = 0;
+ 				info->compress_type = 0;
