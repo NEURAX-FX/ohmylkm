@@ -1,0 +1,121 @@
+From: koraynilay <koray.fra@gmail.com>
+Date: Thu, 3 Dec 2026 11:19:04 +0100
+Subject: [PATCH] btrfs: preserve btrfs.compression when setting inode flags
+
+Commit e8a0095c7df170 ("btrfs: preserve the compression property when
+other inode flags change") fixed an issue where any call to
+FS_IOC_SETFLAGS (e.g. via chattr) would overwrite the btrfs.compression
+property with the mount default compression type, even when no flag bits
+change and even for flags unrelated to compression.
+
+Update the fixed code to also preserve the newly introduced level
+specification by using the new btrfs_compress_typelevel2str() helper.
+
+Also move BTRFS_COMPRESS_PROP_MAX_LEN from props.c to props.h so it can
+be used by ioctl.c, since it now requires a temporary buffer to write the
+property string to.
+
+[ Commit message and code adapted from Zygo's patch for this same issue ]
+
+Reported-by: Zygo Blaxell <ce3g8jdj@umail.furryterror.org>
+Suggested-by: Zygo Blaxell <ce3g8jdj@umail.furryterror.org>
+Assisted-by: Gemini:3.1-pro antigravity-cli-1.1.7
+Signed-off-by: koraynilay <koray.fra@gmail.com>
+
+Link: https://lore.kernel.org/linux-btrfs/20261203101904.204251-7-koray.fra@gmail.com/
+
+[MT6989 6.1] Unchanged compression flags already skip rewriting the xattr.
+Use the complete cached property for the remaining flag transitions.
+---
+diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
+index 7f4274a80c27996610c050f71d490c060cc9cefb..aa1bc3463a97281fcca563b48213290391e37bd7 100644
+--- a/fs/btrfs/ioctl.c
++++ b/fs/btrfs/ioctl.c
+@@ -243,6 +243,7 @@ int btrfs_fileattr_set(struct user_namespace *mnt_userns,
+ 	unsigned int fsflags, old_fsflags;
+ 	int ret;
+ 	const char *comp = NULL;
++	char comp_buf[BTRFS_COMPRESS_PROP_MAX_LEN];
+ 	u32 binode_flags;
+ 	bool prop_set = false;
+ 
+@@ -345,31 +346,20 @@ int btrfs_fileattr_set(struct user_namespace *mnt_userns,
+ 		binode_flags &= ~BTRFS_INODE_COMPRESS;
+ 		binode_flags |= BTRFS_INODE_NOCOMPRESS;
+ 	} else if (fsflags & FS_COMPR_FL) {
+-		enum btrfs_compression_type comp_type;
+-
+ 		if (IS_SWAPFILE(inode))
+ 			return -ETXTBSY;
+ 
+ 		binode_flags |= BTRFS_INODE_COMPRESS;
+ 		binode_flags &= ~BTRFS_INODE_NOCOMPRESS;
+ 
+-		/*
+-		 * Keep the algorithm recorded in the compression property,
+-		 * otherwise changing an unrelated attribute would reset it to
+-		 * the mount default, since FS_IOC_SETFLAGS callers write back
+-		 * the whole flag set they got from FS_IOC_GETFLAGS and that
+-		 * includes FS_COMPR_FL for any inode carrying the property.
+-		 *
+-		 * Inodes with the compress flag set but no property keep using
+-		 * the mount default, so they behave as before.
+-		 */
+-		if (binode->prop_compress)
+-			comp_type = binode->prop_compress;
+-		else if (fs_info->compress_type)
+-			comp_type = fs_info->compress_type;
+-		else
+-			comp_type = BTRFS_COMPRESS_ZLIB;
+-		comp = btrfs_compress_type2str(comp_type);
++		/* Preserve both the property algorithm and its explicit level. */
++		comp = btrfs_compress_typelevel2str(binode->prop_compress,
++						    binode->prop_compress_level,
++						    comp_buf, sizeof(comp_buf));
++		if (!comp)
++			comp = btrfs_compress_type2str(fs_info->compress_type);
++		if (!comp || !*comp)
++			comp = btrfs_compress_type2str(BTRFS_COMPRESS_ZLIB);
+ 	} else {
+ 		binode_flags &= ~(BTRFS_INODE_COMPRESS | BTRFS_INODE_NOCOMPRESS);
+ 	}
+diff --git a/fs/btrfs/props.c b/fs/btrfs/props.c
+index 1a624b78c9705a9df99ab4067c7a4bbc7ecac110..1cc5923d8a09b052c17b163eb34f22000c46fee1 100644
+--- a/fs/btrfs/props.c
++++ b/fs/btrfs/props.c
+@@ -11,15 +11,6 @@
+ #include "xattr.h"
+ #include "compression.h"
+ 
+-/*
+- * Max length of compression algorithm:level string.
+- *
+- * For now the longest possible string is "zstd:-15", which is
+- * 8 characters + 1 terminating null byte.
+- * Rounding it up to the closest power of 2 gives 16.
+- */
+-#define BTRFS_COMPRESS_PROP_MAX_LEN 16
+-
+ #define BTRFS_PROP_HANDLERS_HT_BITS 8
+ static DEFINE_HASHTABLE(prop_handlers_ht, BTRFS_PROP_HANDLERS_HT_BITS);
+ 
+diff --git a/fs/btrfs/props.h b/fs/btrfs/props.h
+index ca9dd3df129b9e153544b4ca2f83767a0fe25621..df3e8591c0d74b82012fb1aaa6e265543ee832df 100644
+--- a/fs/btrfs/props.h
++++ b/fs/btrfs/props.h
+@@ -8,6 +8,15 @@
+ 
+ #include "ctree.h"
+ 
++/*
++ * Max length of compression algorithm:level string.
++ *
++ * For now the longest possible string is "zstd:-15", which is
++ * 8 characters + 1 terminating null byte.
++ * Rounding it up to the closest power of 2 gives 16.
++ */
++#define BTRFS_COMPRESS_PROP_MAX_LEN 16
++
+ void __init btrfs_props_init(void);
+ 
+ int btrfs_set_prop(struct btrfs_trans_handle *trans, struct inode *inode,
