@@ -1,0 +1,64 @@
+From: Filipe Manana <fdmanana@suse.com>
+Date: Mon, 8 Jun 2026 11:48:58 +0100
+Subject: [PATCH] btrfs: fix transaction abort logic in btrfs_fileattr_set()
+
+There's no need to abort the transaction if we failed to set or delete a
+property, as we haven't done any change. However we need to abort if we
+set a property or delete a property and then fail to update the inode
+item, as that would leave the inode's state in subvolume tree
+inconsistent.
+
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: 9d78a98796f215d9973e1e53871b2d63420f3608
+---
+diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
+index c35b986e05238a499d403bae02b7a63be338a473..2e5753ea9791fe9c911957b26459001cde03cfce 100644
+--- a/fs/btrfs/ioctl.c
++++ b/fs/btrfs/ioctl.c
+@@ -244,6 +244,7 @@ int btrfs_fileattr_set(struct user_namespace *mnt_userns,
+ 	int ret;
+ 	const char *comp = NULL;
+ 	u32 binode_flags;
++	bool prop_set = false;
+ 
+ 	if (btrfs_root_readonly(root))
+ 		return -EROFS;
+@@ -371,17 +372,15 @@ int btrfs_fileattr_set(struct user_namespace *mnt_userns,
+ 	if (comp) {
+ 		ret = btrfs_set_prop(trans, inode, "btrfs.compression", comp,
+ 				     strlen(comp), 0);
+-		if (ret) {
+-			btrfs_abort_transaction(trans, ret);
++		if (ret)
+ 			goto out_end_trans;
+-		}
++		prop_set = true;
+ 	} else {
+ 		ret = btrfs_set_prop(trans, inode, "btrfs.compression", NULL,
+ 				     0, 0);
+-		if (ret && ret != -ENODATA) {
+-			btrfs_abort_transaction(trans, ret);
++		prop_set = (ret == 0);
++		if (ret && ret != -ENODATA)
+ 			goto out_end_trans;
+-		}
+ 	}
+ 
+ update_flags:
+@@ -390,6 +389,12 @@ update_flags:
+ 	inode_inc_iversion(inode);
+ 	inode->i_ctime = current_time(inode);
+ 	ret = btrfs_update_inode(trans, root, BTRFS_I(inode));
++	/*
++	 * If we set a property or deleted one, we must abort if we fail to
++	 * update the inode, to avoid persisting an inconsistent state.
++	 */
++	if (unlikely(ret && prop_set))
++		btrfs_abort_transaction(trans, ret);
+ 
+  out_end_trans:
+ 	btrfs_end_transaction(trans);
