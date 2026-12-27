@@ -1,0 +1,131 @@
+From: koraynilay <koray.fra@gmail.com>
+Date: Thu, 3 Dec 2026 11:19:01 +0100
+Subject: [PATCH] btrfs: add per-inode compression levels in xattrs
+
+Add support for specifying algo:level using
+btrfs property set /path/to/file compression "algo:level".
+
+Add a signed 8 bit prop_compress_level property to btrfs_inode, which
+can support from level -128 to 127, plenty for the currently supported
+algo:level(s).
+
+Change prop_compression_apply() to use the already present
+btrfs_match_compress_type() and btrfs_compress_str2level() to parse the
+xattr, using a stack-based buffer and memcpy() to convert the
+user-supplied xattr value to a NUL-terminated string to be used by
+btrfs_compress_str2level().
+
+Assisted-by: Gemini:3.1-pro antigravity-cli-1.1.5
+Signed-off-by: koraynilay <koray.fra@gmail.com>
+
+Link: https://lore.kernel.org/linux-btrfs/20261203101904.204251-4-koray.fra@gmail.com/
+
+[MT6989 6.1] In 6.1 compress_file_range handles both inline and regular data.
+Clear the cached level on inode reuse, removal and no/none.
+---
+diff --git a/fs/btrfs/btrfs_inode.h b/fs/btrfs/btrfs_inode.h
+index e7f8b2953a185cb4e88bbb7e32cd221c1d5e1c58..b9596369897210c71847850356a8f0ad622adc3e 100644
+--- a/fs/btrfs/btrfs_inode.h
++++ b/fs/btrfs/btrfs_inode.h
+@@ -234,7 +234,8 @@ struct btrfs_inode {
+ 	/*
+ 	 * Cached values of inode properties
+ 	 */
+-	unsigned prop_compress;		/* per-file compression algorithm */
++	u8 prop_compress;		/* per-file compression algorithm */
++	s8 prop_compress_level;
+ 	/*
+ 	 * Force compression on the file using the defrag ioctl, could be
+ 	 * different from prop_compress and takes precedence if set
+diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
+index e050938af73b2d2151ad9f2659025b224eb51205..1c4646823650ce09892371cce51a2a934249c37f 100644
+--- a/fs/btrfs/inode.c
++++ b/fs/btrfs/inode.c
+@@ -712,6 +712,10 @@ again:
+ 			compress_level = BTRFS_I(inode)->defrag_compress_level;
+ 		} else if (BTRFS_I(inode)->prop_compress) {
+ 			compress_type = BTRFS_I(inode)->prop_compress;
++			if (BTRFS_I(inode)->prop_compress_level)
++				compress_level = BTRFS_I(inode)->prop_compress_level;
++			else if (compress_type != fs_info->compress_type)
++				compress_level = 0;
+ 		}
+ 
+ 		/*
+@@ -8930,6 +8934,7 @@ struct inode *btrfs_alloc_inode(struct super_block *sb)
+ 					      BTRFS_BLOCK_RSV_DELALLOC);
+ 	ei->runtime_flags = 0;
+ 	ei->prop_compress = BTRFS_COMPRESS_NONE;
++	ei->prop_compress_level = 0;
+ 	ei->defrag_compress = BTRFS_COMPRESS_NONE;
+ 	ei->defrag_compress_level = 0;
+ 
+diff --git a/fs/btrfs/props.c b/fs/btrfs/props.c
+index c8a93f2312a71923cecb6c34b4d6dc0a198468b2..7c6ab000dec19556b9f0c5b01628db9a177e5ba6 100644
+--- a/fs/btrfs/props.c
++++ b/fs/btrfs/props.c
+@@ -336,13 +336,17 @@ static int prop_compression_apply(struct inode *inode, const char *value,
+ 				  size_t len)
+ {
+ 	struct btrfs_fs_info *fs_info = btrfs_sb(inode->i_sb);
++	char value_str[BTRFS_COMPRESS_PROP_MAX_LEN];
++	int level = 0;
+ 	int type;
++	int ret;
+ 
+ 	/* Reset to defaults */
+ 	if (len == 0) {
+ 		BTRFS_I(inode)->flags &= ~BTRFS_INODE_COMPRESS;
+ 		BTRFS_I(inode)->flags &= ~BTRFS_INODE_NOCOMPRESS;
+ 		BTRFS_I(inode)->prop_compress = BTRFS_COMPRESS_NONE;
++		BTRFS_I(inode)->prop_compress_level = 0;
+ 		return 0;
+ 	}
+ 
+@@ -352,25 +356,40 @@ static int prop_compression_apply(struct inode *inode, const char *value,
+ 		BTRFS_I(inode)->flags |= BTRFS_INODE_NOCOMPRESS;
+ 		BTRFS_I(inode)->flags &= ~BTRFS_INODE_COMPRESS;
+ 		BTRFS_I(inode)->prop_compress = BTRFS_COMPRESS_NONE;
++		BTRFS_I(inode)->prop_compress_level = 0;
+ 
+ 		return 0;
+ 	}
+ 
+-	if (!strncmp("lzo", value, 3)) {
++	if (len >= sizeof(value_str))
++		return -EINVAL;
++	memcpy(value_str, value, len);
++	value_str[len] = '\0';
++
++	if (btrfs_match_compress_type(value_str, "lzo", true))
+ 		type = BTRFS_COMPRESS_LZO;
+-		btrfs_set_fs_incompat(fs_info, COMPRESS_LZO);
+-	} else if (!strncmp("zlib", value, 4)) {
++	else if (btrfs_match_compress_type(value_str, "zlib", true))
+ 		type = BTRFS_COMPRESS_ZLIB;
+-	} else if (!strncmp("zstd", value, 4)) {
++	else if (btrfs_match_compress_type(value_str, "zstd", true))
+ 		type = BTRFS_COMPRESS_ZSTD;
+-		btrfs_set_fs_incompat(fs_info, COMPRESS_ZSTD);
+-	} else {
++	else
+ 		return -EINVAL;
++
++	/* Bare zlib/zstd may inherit a matching mount level; :0 means default. */
++	if (type != BTRFS_COMPRESS_LZO && value_str[4] == ':') {
++		ret = btrfs_compress_str2level(type, value_str + 4, &level);
++		if (ret)
++			return ret;
+ 	}
++	if (type == BTRFS_COMPRESS_LZO)
++		btrfs_set_fs_incompat(fs_info, COMPRESS_LZO);
++	else if (type == BTRFS_COMPRESS_ZSTD)
++		btrfs_set_fs_incompat(fs_info, COMPRESS_ZSTD);
+ 
+ 	BTRFS_I(inode)->flags &= ~BTRFS_INODE_NOCOMPRESS;
+ 	BTRFS_I(inode)->flags |= BTRFS_INODE_COMPRESS;
+ 	BTRFS_I(inode)->prop_compress = type;
++	BTRFS_I(inode)->prop_compress_level = level;
+ 
+ 	return 0;
+ }
