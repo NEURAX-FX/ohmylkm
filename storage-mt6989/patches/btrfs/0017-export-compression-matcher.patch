@@ -1,0 +1,70 @@
+From: koraynilay <koray.fra@gmail.com>
+Date: Thu, 3 Dec 2026 11:18:59 +0100
+Subject: [PATCH] btrfs: export btrfs_match_compress_type(), move it to compression.h
+
+Export btrfs_match_compress_type() from being a static and locally used
+function in super.c and move it to compression.c, exporting it in
+compression.h.  This allows it to be used in the next patches as
+validation for compression algorithm names.
+
+Assisted-by: Gemini:3.1-pro antigravity-cli-1.1.5
+Signed-off-by: koraynilay <koray.fra@gmail.com>
+
+Link: https://lore.kernel.org/linux-btrfs/20261203101904.204251-2-koray.fra@gmail.com/
+---
+diff --git a/fs/btrfs/compression.c b/fs/btrfs/compression.c
+index 137dfb1444191777cec6eae452087eaf44415a71..d8d311d3f1dd02c0af6c6b59c1c40bad6b3ab181 100644
+--- a/fs/btrfs/compression.c
++++ b/fs/btrfs/compression.c
+@@ -1747,3 +1747,20 @@ int btrfs_compress_str2level(unsigned int type, const char *str, int *level_ret)
+ 	*level_ret = btrfs_compress_set_level(type, level);
+ 	return 0;
+ }
++
++/**
++ * btrfs_match_compress_type - Check if the string matches the compression type
++ * @string:         The string to check
++ * @type:           The compression type string (name) to match against (e.g. "zstd")
++ * @may_have_level: If true, the string may have a level suffix (e.g., ":1")
++ *
++ * Return: %true if the string matches the type and, if %may_have_level is %true,
++ * has a level suffix, %false otherwise.
++ */
++bool btrfs_match_compress_type(const char *string, const char *type, bool may_have_level)
++{
++	const int len = strlen(type);
++
++	return (strncmp(string, type, len) == 0) &&
++		((may_have_level && string[len] == ':') || string[len] == '\0');
++}
+diff --git a/fs/btrfs/compression.h b/fs/btrfs/compression.h
+index 124139d63c7ca6d2fa429445eaa64f2bd720eeff..23412038b2eae03ab64b3e61c3dcd07dcf0a549b 100644
+--- a/fs/btrfs/compression.h
++++ b/fs/btrfs/compression.h
+@@ -93,6 +93,7 @@ void btrfs_submit_compressed_read(struct inode *inode, struct bio *bio,
+ 				  int mirror_num);
+ 
+ int btrfs_compress_str2level(unsigned int type, const char *str, int *level_ret);
++bool btrfs_match_compress_type(const char *string, const char *type, bool may_have_level);
+ 
+ enum btrfs_compression_type {
+ 	BTRFS_COMPRESS_NONE  = 0,
+diff --git a/fs/btrfs/super.c b/fs/btrfs/super.c
+index 01aa3eeb5fb59908f86440a9802f88977653489e..7c906d0ca07c14f18525c87f177c8d37f03a7e98 100644
+--- a/fs/btrfs/super.c
++++ b/fs/btrfs/super.c
+@@ -614,14 +614,6 @@ out:
+ 	return ret;
+ }
+ 
+-static bool btrfs_match_compress_type(const char *string, const char *type, bool may_have_level)
+-{
+-	const int len = strlen(type);
+-
+-	return (strncmp(string, type, len) == 0) &&
+-		((may_have_level && string[len] == ':') || string[len] == '\0');
+-}
+-
+ /*
+  * Regular mount options parser.  Everything that is needed only when
+  * reading in a new superblock is parsed here.
