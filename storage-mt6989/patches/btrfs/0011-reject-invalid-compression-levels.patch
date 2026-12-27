@@ -1,0 +1,210 @@
+From: Qu Wenruo <wqu@suse.com>
+Date: Mon, 25 Aug 2025 19:56:26 +0930
+Subject: [PATCH] btrfs: reject invalid compression level
+
+Inspired by recent changes to compression level parsing in
+6db1df415d73fc ("btrfs: accept and ignore compression level for lzo")
+it turns out that we do not do any extra validation for compression
+level input string, thus allowing things like "compress=lzo:invalid" to
+be accepted without warnings.
+
+Although we accept levels that are beyond the supported algorithm
+ranges, accepting completely invalid level specification is not correct.
+
+Fix the too loose checks for compression level, by doing proper error
+handling of kstrtoint(), so that we will reject not only too large
+values (beyond int range) but also completely wrong levels like
+"lzo:invalid".
+
+Signed-off-by: Qu Wenruo <wqu@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: b98b208300573f4ab29507f81194a6030b208444
+
+[MT6989 6.1] Share suffix parsing across algorithms in the 6.1 token parser.
+Restore the signed level alongside the algorithm on failed remount.
+---
+diff --git a/fs/btrfs/compression.c b/fs/btrfs/compression.c
+index 540d57af77560f23d852f24bc1e5e3e1b350a879..137dfb1444191777cec6eae452087eaf44415a71 100644
+--- a/fs/btrfs/compression.c
++++ b/fs/btrfs/compression.c
+@@ -1732,25 +1732,18 @@ out:
+ 	return ret;
+ }
+ 
+-/*
+- * Convert the compression suffix (eg. after "zlib" starting with ":") to
+- * level, unrecognized string will set the default level
+- */
+-int btrfs_compress_str2level(unsigned int type, const char *str)
++/* Parse a signed suffix, clamping numeric levels to the algorithm's limits. */
++int btrfs_compress_str2level(unsigned int type, const char *str, int *level_ret)
+ {
+ 	int level = 0;
+ 	int ret;
+ 
+-	if (!type)
+-		return 0;
+-
+-	if (str[0] == ':') {
++	if (type && str[0] == ':') {
+ 		ret = kstrtoint(str + 1, 10, &level);
+ 		if (ret)
+-			level = 0;
++			return ret;
+ 	}
+ 
+-	level = btrfs_compress_set_level(type, level);
+-
+-	return level;
++	*level_ret = btrfs_compress_set_level(type, level);
++	return 0;
+ }
+diff --git a/fs/btrfs/compression.h b/fs/btrfs/compression.h
+index c7a7c11b5108cb149c5683aa7b4d227d52114731..124139d63c7ca6d2fa429445eaa64f2bd720eeff 100644
+--- a/fs/btrfs/compression.h
++++ b/fs/btrfs/compression.h
+@@ -92,7 +92,7 @@ blk_status_t btrfs_submit_compressed_write(struct btrfs_inode *inode, u64 start,
+ void btrfs_submit_compressed_read(struct inode *inode, struct bio *bio,
+ 				  int mirror_num);
+ 
+-int btrfs_compress_str2level(unsigned int type, const char *str);
++int btrfs_compress_str2level(unsigned int type, const char *str, int *level_ret);
+ 
+ enum btrfs_compression_type {
+ 	BTRFS_COMPRESS_NONE  = 0,
+diff --git a/fs/btrfs/super.c b/fs/btrfs/super.c
+index 5fc77614e800a0aebf378abc8c3b98b42652eefd..01aa3eeb5fb59908f86440a9802f88977653489e 100644
+--- a/fs/btrfs/super.c
++++ b/fs/btrfs/super.c
+@@ -634,7 +634,7 @@ int btrfs_parse_options(struct btrfs_fs_info *info, char *options,
+ 	char *p, *num;
+ 	int intarg;
+ 	int ret = 0;
+-	char *compress_type;
++	const char *compress_type;
+ 	bool compress_force = false;
+ 	enum btrfs_compression_type saved_compress_type;
+ 	int saved_compress_level;
+@@ -727,66 +727,56 @@ int btrfs_parse_options(struct btrfs_fs_info *info, char *options,
+ 			saved_compress_force =
+ 				btrfs_test_opt(info, FORCE_COMPRESS);
+ 			saved_compress_level = info->compress_level;
+-			if (token == Opt_compress ||
+-			    token == Opt_compress_force ||
+-			    btrfs_match_compress_type(args[0].from, "zlib", true)) {
++			/* Bare options have no initialized argument. */
++			if (token == Opt_compress || token == Opt_compress_force)
+ 				compress_type = "zlib";
++			else
++				compress_type = args[0].from;
+ 
++			if (btrfs_match_compress_type(compress_type, "zlib", true))
+ 				info->compress_type = BTRFS_COMPRESS_ZLIB;
+-				info->compress_level = BTRFS_ZLIB_DEFAULT_LEVEL;
+-				/*
+-				 * args[0] contains uninitialized data since
+-				 * for these tokens we don't expect any
+-				 * parameter.
+-				 */
+-				if (token != Opt_compress &&
+-				    token != Opt_compress_force)
+-					info->compress_level =
+-					  btrfs_compress_str2level(
+-							BTRFS_COMPRESS_ZLIB,
+-							args[0].from + 4);
+-				btrfs_set_opt(info->mount_opt, COMPRESS);
+-				btrfs_clear_opt(info->mount_opt, NODATACOW);
+-				btrfs_clear_opt(info->mount_opt, NODATASUM);
+-				no_compress = 0;
+-			} else if (btrfs_match_compress_type(args[0].from, "lzo", true)) {
+-				compress_type = "lzo";
++			else if (btrfs_match_compress_type(compress_type, "lzo", true))
+ 				info->compress_type = BTRFS_COMPRESS_LZO;
+-				info->compress_level = btrfs_compress_str2level(
+-						BTRFS_COMPRESS_LZO, args[0].from + 3);
+-				if (args[0].from[3] == ':' && args[0].from[4])
+-					btrfs_warn(info, "Compression level ignored for LZO");
+-				btrfs_set_opt(info->mount_opt, COMPRESS);
+-				btrfs_clear_opt(info->mount_opt, NODATACOW);
+-				btrfs_clear_opt(info->mount_opt, NODATASUM);
+-				btrfs_set_fs_incompat(info, COMPRESS_LZO);
+-				no_compress = 0;
+-			} else if (btrfs_match_compress_type(args[0].from, "zstd", true)) {
+-				compress_type = "zstd";
++			else if (btrfs_match_compress_type(compress_type, "zstd", true))
+ 				info->compress_type = BTRFS_COMPRESS_ZSTD;
+-				info->compress_level =
+-					btrfs_compress_str2level(
+-							 BTRFS_COMPRESS_ZSTD,
+-							 args[0].from + 4);
++			else if (btrfs_match_compress_type(compress_type, "no", false) ||
++				 btrfs_match_compress_type(compress_type, "none", false))
++				info->compress_type = BTRFS_COMPRESS_NONE;
++			else {
++				btrfs_err(info, "unrecognized compression value %s", compress_type);
++				ret = -EINVAL;
++				goto out;
++			}
++
++			if (info->compress_type != BTRFS_COMPRESS_NONE) {
++				const char *name = btrfs_compress_type2str(info->compress_type);
++				const char *suffix = compress_type + strlen(name);
++
++				ret = btrfs_compress_str2level(info->compress_type, suffix,
++							       &info->compress_level);
++				if (ret) {
++					btrfs_err(info, "failed to parse compression option '%s'",
++						  compress_type);
++					goto out;
++				}
++				compress_type = name;
++				if (info->compress_type == BTRFS_COMPRESS_LZO) {
++					if (*suffix)
++						btrfs_warn(info, "Compression level ignored for LZO");
++					btrfs_set_fs_incompat(info, COMPRESS_LZO);
++				} else if (info->compress_type == BTRFS_COMPRESS_ZSTD) {
++					btrfs_set_fs_incompat(info, COMPRESS_ZSTD);
++				}
+ 				btrfs_set_opt(info->mount_opt, COMPRESS);
+ 				btrfs_clear_opt(info->mount_opt, NODATACOW);
+ 				btrfs_clear_opt(info->mount_opt, NODATASUM);
+-				btrfs_set_fs_incompat(info, COMPRESS_ZSTD);
+ 				no_compress = 0;
+-			} else if (btrfs_match_compress_type(args[0].from, "no", false) ||
+-				   btrfs_match_compress_type(args[0].from, "none", false)) {
+-				compress_type = "no";
++			} else {
+ 				info->compress_level = 0;
+-				info->compress_type = 0;
+ 				btrfs_clear_opt(info->mount_opt, COMPRESS);
+ 				btrfs_clear_opt(info->mount_opt, FORCE_COMPRESS);
+ 				compress_force = false;
+ 				no_compress++;
+-			} else {
+-				btrfs_err(info, "unrecognized compression value %s",
+-					  args[0].from);
+-				ret = -EINVAL;
+-				goto out;
+ 			}
+ 
+ 			if (compress_force) {
+@@ -2012,7 +2002,8 @@ static int btrfs_remount(struct super_block *sb, int *flags, char *data)
+ 	struct btrfs_fs_info *fs_info = btrfs_sb(sb);
+ 	unsigned old_flags = sb->s_flags;
+ 	unsigned long old_opts = fs_info->mount_opt;
+-	unsigned long old_compress_type = fs_info->compress_type;
++	int old_compress_type = fs_info->compress_type;
++	int old_compress_level = fs_info->compress_level;
+ 	u64 old_max_inline = fs_info->max_inline;
+ 	u32 old_thread_pool_size = fs_info->thread_pool_size;
+ 	u32 old_metadata_ratio = fs_info->metadata_ratio;
+@@ -2190,6 +2181,7 @@ restore:
+ 	sb->s_flags = old_flags;
+ 	fs_info->mount_opt = old_opts;
+ 	fs_info->compress_type = old_compress_type;
++	fs_info->compress_level = old_compress_level;
+ 	fs_info->max_inline = old_max_inline;
+ 	btrfs_resize_thread_pool(fs_info,
+ 		old_thread_pool_size, fs_info->thread_pool_size);
