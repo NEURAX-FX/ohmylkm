@@ -1,0 +1,439 @@
+From: Daniel Vacek <neelx@suse.com>
+Date: Thu, 30 Jan 2025 18:58:19 +0100
+Subject: [PATCH] btrfs: zstd: enable negative compression levels mount option
+
+Allow using the fast modes (negative compression levels) of zstd as a
+mount option.
+
+As per the results, the compression ratio is (expectedly) lower:
+
+for level in {-15..-1} 1 2 3; \
+do printf "level %3d\n" $level; \
+  mount -o compress=zstd:$level /dev/sdb /mnt/test/; \
+  grep sdb /proc/mounts; \
+  cp -r /usr/bin       /mnt/test/; sync; compsize /mnt/test/bin; \
+  cp -r /usr/share/doc /mnt/test/; sync; compsize /mnt/test/doc; \
+  cp    enwik9         /mnt/test/; sync; compsize /mnt/test/enwik9; \
+  cp    linux-6.13.tar /mnt/test/; sync; compsize /mnt/test/linux-6.13.tar; \
+  rm -r /mnt/test/{bin,doc,enwik9,linux-6.13.tar}; \
+  umount /mnt/test/; \
+done |& tee results | \
+awk '/^level/{print}/^TOTAL/{print$3"\t"$2"  |"}' | paste - - - - -
+
+		266M	bin  |	45M	doc  |	953M	wiki |	1.4G	source
+=============================+===============+===============+===============+
+level -15	180M	67%  |	30M	68%  |	694M	72%  |	598M	40%  |
+level -14	180M	67%  |	30M	67%  |	683M	71%  |	581M	39%  |
+level -13	177M	66%  |	29M	66%  |	671M	70%  |	566M	38%  |
+level -12	174M	65%  |	29M	65%  |	658M	69%  |	548M	37%  |
+level -11	174M	65%  |	28M	64%  |	645M	67%  |	530M	35%  |
+level -10	171M	64%  |	28M	62%  |	631M	66%  |	512M	34%  |
+level  -9	165M	62%  |	27M	61%  |	615M	64%  |	493M	33%  |
+level  -8	161M	60%  |	27M	59%  |	598M	62%  |	475M	32%  |
+level  -7	155M	58%  |	26M	58%  |	582M	61%  |	457M	30%  |
+level  -6	151M	56%  |	25M	56%  |	565M	59%  |	437M	29%  |
+level  -5	145M	54%  |	24M	55%  |	545M	57%  |	417M	28%  |
+level  -4	139M	52%  |	23M	52%  |	520M	54%  |	391M	26%  |
+level  -3	135M	50%  |	22M	50%  |	495M	51%  |	369M	24%  |
+level  -2	127M	47%  |	22M	48%  |	470M	49%  |	349M	23%  |
+level  -1	120M	45%  |	21M	47%  |	452M	47%  |	332M	22%  |
+level   1	110M	41%  |	17M	39%  |	362M	38%  |	290M	19%  |
+level   2	106M	40%  |	17M	38%  |	349M	36%  |	288M	19%  |
+level   3	104M	39%  |	16M	37%  |	340M	35%  |	276M	18%  |
+
+The samples represent some data sets that can be commonly found and show
+approximate compressibility. The fast levels trade off speed for ratio
+and are best suitable for highly compressible data.
+
+As can be seen above, comparing the results to the current default zstd
+level 3, the negative levels are roughly 2x worse at -15 and the
+ratio increases almost linearly with each level.
+
+Signed-off-by: Daniel Vacek <neelx@suse.com>
+[ update changelog ]
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: da798fa519df6f995a493ca5105c72ccc4fc7b75
+Link: https://lkml.iu.edu/2501.3/06350.html
+
+[MT6989 6.1] Use the page-based compressor and ctree.h; no fs_context exists here.
+Keep signed levels separate from the compression type.
+---
+diff --git a/fs/btrfs/compression.c b/fs/btrfs/compression.c
+index cb56ac8b925e6a1a9874a7b119c057f71f0a2e00..e5d3d450dfb425c0daa6fdf3d9384148b17416d7 100644
+--- a/fs/btrfs/compression.c
++++ b/fs/btrfs/compression.c
+@@ -932,7 +932,7 @@ static const struct btrfs_compress_op * const btrfs_compress_op[] = {
+ 	&btrfs_zstd_compress,
+ };
+ 
+-static struct list_head *alloc_workspace(int type, unsigned int level)
++static struct list_head *alloc_workspace(int type, int level)
+ {
+ 	switch (type) {
+ 	case BTRFS_COMPRESS_NONE: return alloc_heuristic_ws(level);
+@@ -1010,7 +1010,7 @@ static void btrfs_cleanup_workspace_manager(int type)
+  * Preallocation makes a forward progress guarantees and we do not return
+  * errors.
+  */
+-struct list_head *btrfs_get_workspace(int type, unsigned int level)
++struct list_head *btrfs_get_workspace(int type, int level)
+ {
+ 	struct workspace_manager *wsm;
+ 	struct list_head *workspace;
+@@ -1160,14 +1160,14 @@ static void put_workspace(int type, struct list_head *ws)
+  * Adjust @level according to the limits of the compression algorithm or
+  * fallback to default
+  */
+-static unsigned int btrfs_compress_set_level(int type, unsigned level)
++static int btrfs_compress_set_level(unsigned int type, int level)
+ {
+ 	const struct btrfs_compress_op *ops = btrfs_compress_op[type];
+ 
+ 	if (level == 0)
+ 		level = ops->default_level;
+ 	else
+-		level = min(level, ops->max_level);
++		level = clamp(level, ops->min_level, ops->max_level);
+ 
+ 	return level;
+ }
+@@ -1176,10 +1176,7 @@ static unsigned int btrfs_compress_set_level(int type, unsigned level)
+  * Given an address space and start and length, compress the bytes into @pages
+  * that are allocated on demand.
+  *
+- * @type_level is encoded algorithm and level, where level 0 means whatever
+- * default the algorithm chooses and is opaque here;
+- * - compression algo are 0-3
+- * - the level are bits 4-7
++ * @type selects the algorithm; @level is signed, with 0 selecting its default.
+  *
+  * @out_pages is an in/out parameter, holds maximum number of pages to allocate
+  * and returns number of actually allocated pages
+@@ -1192,14 +1189,12 @@ static unsigned int btrfs_compress_set_level(int type, unsigned level)
+  * @total_out is an in/out parameter, must be set to the input length and will
+  * be also used to return the total number of compressed bytes
+  */
+-int btrfs_compress_pages(unsigned int type_level, struct address_space *mapping,
++int btrfs_compress_pages(unsigned int type, int level, struct address_space *mapping,
+ 			 u64 start, struct page **pages,
+ 			 unsigned long *out_pages,
+ 			 unsigned long *total_in,
+ 			 unsigned long *total_out)
+ {
+-	int type = btrfs_compress_type(type_level);
+-	int level = btrfs_compress_level(type_level);
+ 	struct list_head *workspace;
+ 	int ret;
+ 
+@@ -1727,16 +1722,16 @@ out:
+  * Convert the compression suffix (eg. after "zlib" starting with ":") to
+  * level, unrecognized string will set the default level
+  */
+-unsigned int btrfs_compress_str2level(unsigned int type, const char *str)
++int btrfs_compress_str2level(unsigned int type, const char *str)
+ {
+-	unsigned int level = 0;
++	int level = 0;
+ 	int ret;
+ 
+ 	if (!type)
+ 		return 0;
+ 
+ 	if (str[0] == ':') {
+-		ret = kstrtouint(str + 1, 10, &level);
++		ret = kstrtoint(str + 1, 10, &level);
+ 		if (ret)
+ 			level = 0;
+ 	}
+diff --git a/fs/btrfs/compression.h b/fs/btrfs/compression.h
+index 1aa02903de69700088cc9e0d9113e18305eae3fc..a3f1c155ebde880125f18bf6260043154eaa718d 100644
+--- a/fs/btrfs/compression.h
++++ b/fs/btrfs/compression.h
+@@ -67,20 +67,10 @@ struct compressed_bio {
+ 	};
+ };
+ 
+-static inline unsigned int btrfs_compress_type(unsigned int type_level)
+-{
+-	return (type_level & 0xF);
+-}
+-
+-static inline unsigned int btrfs_compress_level(unsigned int type_level)
+-{
+-	return ((type_level & 0xF0) >> 4);
+-}
+-
+ void __init btrfs_init_compress(void);
+ void __cold btrfs_exit_compress(void);
+ 
+-int btrfs_compress_pages(unsigned int type_level, struct address_space *mapping,
++int btrfs_compress_pages(unsigned int type, int level, struct address_space *mapping,
+ 			 u64 start, struct page **pages,
+ 			 unsigned long *out_pages,
+ 			 unsigned long *total_in,
+@@ -101,7 +91,7 @@ blk_status_t btrfs_submit_compressed_write(struct btrfs_inode *inode, u64 start,
+ void btrfs_submit_compressed_read(struct inode *inode, struct bio *bio,
+ 				  int mirror_num);
+ 
+-unsigned int btrfs_compress_str2level(unsigned int type, const char *str);
++int btrfs_compress_str2level(unsigned int type, const char *str);
+ 
+ enum btrfs_compression_type {
+ 	BTRFS_COMPRESS_NONE  = 0,
+@@ -122,14 +112,14 @@ struct workspace_manager {
+ 	wait_queue_head_t ws_wait;
+ };
+ 
+-struct list_head *btrfs_get_workspace(int type, unsigned int level);
++struct list_head *btrfs_get_workspace(int type, int level);
+ void btrfs_put_workspace(int type, struct list_head *ws);
+ 
+ struct btrfs_compress_op {
+ 	struct workspace_manager *workspace_manager;
+-	/* Maximum level supported by the compression algorithm */
+-	unsigned int max_level;
+-	unsigned int default_level;
++	int min_level;
++	int max_level;
++	int default_level;
+ };
+ 
+ /* The heuristic workspaces are managed via the 0th workspace manager */
+@@ -175,9 +165,9 @@ int zstd_decompress(struct list_head *ws, unsigned char *data_in,
+ 		size_t destlen);
+ void zstd_init_workspace_manager(void);
+ void zstd_cleanup_workspace_manager(void);
+-struct list_head *zstd_alloc_workspace(unsigned int level);
++struct list_head *zstd_alloc_workspace(int level);
+ void zstd_free_workspace(struct list_head *ws);
+-struct list_head *zstd_get_workspace(unsigned int level);
++struct list_head *zstd_get_workspace(int level);
+ void zstd_put_workspace(struct list_head *ws);
+ 
+ #endif
+diff --git a/fs/btrfs/ctree.h b/fs/btrfs/ctree.h
+index cca1acf2e0371827002e8f1f57f377227c3cd7a3..ee54811dd0200939a413b19acc29115d87d59f15 100644
+--- a/fs/btrfs/ctree.h
++++ b/fs/btrfs/ctree.h
+@@ -700,7 +700,7 @@ struct btrfs_fs_info {
+ 	 */
+ 	unsigned long pending_changes;
+ 	unsigned long compress_type:4;
+-	unsigned int compress_level;
++	int compress_level;
+ 	u32 commit_interval;
+ 	/*
+ 	 * It is a suggestive number, the read side is safe even it gets a
+diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
+index a79da940f5b24c0f2b3aa73c8094748c25edc267..ed8fef06021b33ef270358fc155ccaab2c37f78f 100644
+--- a/fs/btrfs/inode.c
++++ b/fs/btrfs/inode.c
+@@ -727,13 +727,9 @@ again:
+ 		}
+ 
+ 		/* Compression level is applied here and only here */
+-		ret = btrfs_compress_pages(
+-			compress_type | (fs_info->compress_level << 4),
+-					   inode->i_mapping, start,
+-					   pages,
+-					   &nr_pages,
+-					   &total_in,
+-					   &total_compressed);
++		ret = btrfs_compress_pages(compress_type, fs_info->compress_level,
++					   inode->i_mapping, start, pages, &nr_pages,
++					   &total_in, &total_compressed);
+ 
+ 		if (!ret) {
+ 			unsigned long offset = offset_in_page(total_compressed);
+diff --git a/fs/btrfs/zlib.c b/fs/btrfs/zlib.c
+index 94d06a76edb1717b8134d610261e2b6a1f6f36ea..29e7ae901feab01c95bb1b0ed5b50689f9904cfe 100644
+--- a/fs/btrfs/zlib.c
++++ b/fs/btrfs/zlib.c
+@@ -451,6 +451,7 @@ next:
+ 
+ const struct btrfs_compress_op btrfs_zlib_compress = {
+ 	.workspace_manager	= &wsm,
++	.min_level		= 1,
+ 	.max_level		= 9,
+ 	.default_level		= BTRFS_ZLIB_DEFAULT_LEVEL,
+ };
+diff --git a/fs/btrfs/zstd.c b/fs/btrfs/zstd.c
+index 35a0224d4eb7fa9bda5c6560520704bd4e1d6e42..5e256602b64ed0b8f0156adf0928e8192e6eb942 100644
+--- a/fs/btrfs/zstd.c
++++ b/fs/btrfs/zstd.c
+@@ -24,11 +24,12 @@
+ #define ZSTD_BTRFS_MAX_WINDOWLOG 17
+ #define ZSTD_BTRFS_MAX_INPUT (1 << ZSTD_BTRFS_MAX_WINDOWLOG)
+ #define ZSTD_BTRFS_DEFAULT_LEVEL 3
++#define ZSTD_BTRFS_MIN_LEVEL -15
+ #define ZSTD_BTRFS_MAX_LEVEL 15
+ /* 307s to avoid pathologically clashing with transaction commit */
+ #define ZSTD_BTRFS_RECLAIM_JIFFIES (307 * HZ)
+ 
+-static zstd_parameters zstd_get_btrfs_parameters(unsigned int level,
++static zstd_parameters zstd_get_btrfs_parameters(int level,
+ 						 size_t src_len)
+ {
+ 	zstd_parameters params = zstd_get_params(level, src_len);
+@@ -43,8 +44,8 @@ struct workspace {
+ 	void *mem;
+ 	size_t size;
+ 	char *buf;
+-	unsigned int level;
+-	unsigned int req_level;
++	int level;
++	int req_level;
+ 	unsigned long last_used; /* jiffies */
+ 	struct list_head list;
+ 	struct list_head lru_list;
+@@ -91,8 +92,10 @@ static inline struct workspace *list_to_workspace(struct list_head *list)
+ 	return container_of(list, struct workspace, list);
+ }
+ 
+-void zstd_free_workspace(struct list_head *ws);
+-struct list_head *zstd_alloc_workspace(unsigned int level);
++static inline int clip_level(int level)
++{
++	return max(0, level - 1);
++}
+ 
+ /**
+  * Timer callback to free unused workspaces.
+@@ -119,7 +122,7 @@ static void zstd_reclaim_timer_fn(struct timer_list *timer)
+ 	list_for_each_prev_safe(pos, next, &wsm.lru_list) {
+ 		struct workspace *victim = container_of(pos, struct workspace,
+ 							lru_list);
+-		unsigned int level;
++		int level;
+ 
+ 		if (time_after(victim->last_used, reclaim_threshold))
+ 			break;
+@@ -133,8 +136,8 @@ static void zstd_reclaim_timer_fn(struct timer_list *timer)
+ 		list_del(&victim->list);
+ 		zstd_free_workspace(&victim->list);
+ 
+-		if (list_empty(&wsm.idle_ws[level - 1]))
+-			clear_bit(level - 1, &wsm.active_map);
++		if (list_empty(&wsm.idle_ws[level]))
++			clear_bit(level, &wsm.active_map);
+ 
+ 	}
+ 
+@@ -155,19 +158,19 @@ static void zstd_reclaim_timer_fn(struct timer_list *timer)
+  */
+ static void zstd_calc_ws_mem_sizes(void)
+ {
+-	size_t max_size = 0;
+-	unsigned int level;
++	size_t max_size = zstd_dstream_workspace_bound(ZSTD_BTRFS_MAX_INPUT);
++	int level;
+ 
+-	for (level = 1; level <= ZSTD_BTRFS_MAX_LEVEL; level++) {
+-		zstd_parameters params =
+-			zstd_get_btrfs_parameters(level, ZSTD_BTRFS_MAX_INPUT);
+-		size_t level_size =
+-			max_t(size_t,
+-			      zstd_cstream_workspace_bound(&params.cParams),
+-			      zstd_dstream_workspace_bound(ZSTD_BTRFS_MAX_INPUT));
++	for (level = ZSTD_BTRFS_MIN_LEVEL; level <= ZSTD_BTRFS_MAX_LEVEL; level++) {
++		zstd_parameters params;
++		size_t level_size;
+ 
++		if (!level)
++			continue;
++		params = zstd_get_btrfs_parameters(level, ZSTD_BTRFS_MAX_INPUT);
++		level_size = zstd_cstream_workspace_bound(&params.cParams);
+ 		max_size = max_t(size_t, max_size, level_size);
+-		zstd_ws_mem_sizes[level - 1] = max_size;
++		zstd_ws_mem_sizes[clip_level(level)] = max_size;
+ 	}
+ }
+ 
+@@ -228,11 +231,11 @@ void zstd_cleanup_workspace_manager(void)
+  * offer the opportunity to reclaim the workspace in favor of allocating an
+  * appropriately sized one in the future.
+  */
+-static struct list_head *zstd_find_workspace(unsigned int level)
++static struct list_head *zstd_find_workspace(int level)
+ {
+ 	struct list_head *ws;
+ 	struct workspace *workspace;
+-	int i = level - 1;
++	int i = clip_level(level);
+ 
+ 	spin_lock_bh(&wsm.lock);
+ 	for_each_set_bit_from(i, &wsm.active_map, ZSTD_BTRFS_MAX_LEVEL) {
+@@ -242,7 +245,7 @@ static struct list_head *zstd_find_workspace(unsigned int level)
+ 			list_del_init(ws);
+ 			/* keep its place if it's a lower level using this */
+ 			workspace->req_level = level;
+-			if (level == workspace->level)
++			if (clip_level(level) == workspace->level)
+ 				list_del(&workspace->lru_list);
+ 			if (list_empty(&wsm.idle_ws[i]))
+ 				clear_bit(i, &wsm.active_map);
+@@ -264,7 +267,7 @@ static struct list_head *zstd_find_workspace(unsigned int level)
+  * attempt to allocate a new workspace.  If we fail to allocate one due to
+  * memory pressure, go to sleep waiting for the max level workspace to free up.
+  */
+-struct list_head *zstd_get_workspace(unsigned int level)
++struct list_head *zstd_get_workspace(int level)
+ {
+ 	struct list_head *ws;
+ 	unsigned int nofs_flag;
+@@ -312,7 +315,7 @@ void zstd_put_workspace(struct list_head *ws)
+ 	spin_lock_bh(&wsm.lock);
+ 
+ 	/* A node is only taken off the lru if we are the corresponding level */
+-	if (workspace->req_level == workspace->level) {
++	if (clip_level(workspace->req_level) == workspace->level) {
+ 		/* Hide a max level workspace from reclaim */
+ 		if (list_empty(&wsm.idle_ws[ZSTD_BTRFS_MAX_LEVEL - 1])) {
+ 			INIT_LIST_HEAD(&workspace->lru_list);
+@@ -325,13 +328,13 @@ void zstd_put_workspace(struct list_head *ws)
+ 		}
+ 	}
+ 
+-	set_bit(workspace->level - 1, &wsm.active_map);
+-	list_add(&workspace->list, &wsm.idle_ws[workspace->level - 1]);
++	set_bit(workspace->level, &wsm.active_map);
++	list_add(&workspace->list, &wsm.idle_ws[workspace->level]);
+ 	workspace->req_level = 0;
+ 
+ 	spin_unlock_bh(&wsm.lock);
+ 
+-	if (workspace->level == ZSTD_BTRFS_MAX_LEVEL)
++	if (workspace->level == clip_level(ZSTD_BTRFS_MAX_LEVEL))
+ 		cond_wake_up(&wsm.wait);
+ }
+ 
+@@ -344,7 +347,7 @@ void zstd_free_workspace(struct list_head *ws)
+ 	kfree(workspace);
+ }
+ 
+-struct list_head *zstd_alloc_workspace(unsigned int level)
++struct list_head *zstd_alloc_workspace(int level)
+ {
+ 	struct workspace *workspace;
+ 
+@@ -352,8 +355,9 @@ struct list_head *zstd_alloc_workspace(unsigned int level)
+ 	if (!workspace)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	workspace->size = zstd_ws_mem_sizes[level - 1];
+-	workspace->level = level;
++	/* Use level 1 workspace size for all the fast mode negative levels. */
++	workspace->size = zstd_ws_mem_sizes[clip_level(level)];
++	workspace->level = clip_level(level);
+ 	workspace->req_level = level;
+ 	workspace->last_used = jiffies;
+ 	workspace->mem = kvmalloc(workspace->size, GFP_KERNEL);
+@@ -698,6 +702,7 @@ finish:
+ const struct btrfs_compress_op btrfs_zstd_compress = {
+ 	/* ZSTD uses own workspace manager */
+ 	.workspace_manager = NULL,
++	.min_level	= ZSTD_BTRFS_MIN_LEVEL,
+ 	.max_level	= ZSTD_BTRFS_MAX_LEVEL,
+ 	.default_level	= ZSTD_BTRFS_DEFAULT_LEVEL,
+ };
