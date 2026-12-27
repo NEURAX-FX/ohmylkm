@@ -1,0 +1,81 @@
+From: Sam Ho <samho@synology.com>
+Date: Fri, 14 Aug 2026 13:01:11 +0000
+Subject: [PATCH] btrfs: preserve the compression property when other inode flags change
+
+Setting the compression property on an inode also sets BTRFS_INODE_COMPRESS
+on it, and btrfs_inode_flags_to_fsflags() reports that back as FS_COMPR_FL
+to FS_IOC_GETFLAGS. chattr(1), like any other FS_IOC_SETFLAGS caller, reads
+the current flags, flips only the bit the user asked for and writes the
+whole set back, so a request as unrelated as "chattr +i" reaches
+btrfs_fileattr_set() with FS_COMPR_FL set.
+
+btrfs_fileattr_set() takes that as a request to enable compression and
+overwrites the compression property with the algorithm from the mount
+options, falling back to zlib when the filesystem was not mounted with
+-o compress. The algorithm the user selected is silently replaced:
+
+  # btrfs property set /mnt/foo compression zstd
+  # btrfs property get /mnt/foo compression
+  compression=zstd
+  # chattr +i /mnt/foo
+  # btrfs property get /mnt/foo compression
+  compression=zlib
+
+Every chattr operation triggers this, not just +i, and directories are
+affected as well, so files created afterwards inherit the wrong algorithm
+too. On a filesystem mounted with -o compress=lzo the property is replaced
+with lzo instead. Recovering needs a chattr -i first, because the immutable
+flag rejects the setxattr that "btrfs property set" issues.
+
+Prefer the algorithm recorded in the compression property and only fall
+back to the mount default when there is no property, so that unrelated
+flag changes no longer overwrite the user's choice. Inodes that have the
+compress flag set but no property still get the default, so they behave
+as before.
+
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Sam Ho <samho@synology.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: e8a0095c7df170945b4740eda4e2738a50f97fc6
+---
+diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
+index 5be226113306bcc4bee2b41c71fe0a1400b27c11..c35b986e05238a499d403bae02b7a63be338a473 100644
+--- a/fs/btrfs/ioctl.c
++++ b/fs/btrfs/ioctl.c
+@@ -331,6 +331,7 @@ int btrfs_fileattr_set(struct user_namespace *mnt_userns,
+ 		binode_flags &= ~BTRFS_INODE_COMPRESS;
+ 		binode_flags |= BTRFS_INODE_NOCOMPRESS;
+ 	} else if (fsflags & FS_COMPR_FL) {
++		enum btrfs_compression_type comp_type;
+ 
+ 		if (IS_SWAPFILE(inode))
+ 			return -ETXTBSY;
+@@ -338,9 +339,23 @@ int btrfs_fileattr_set(struct user_namespace *mnt_userns,
+ 		binode_flags |= BTRFS_INODE_COMPRESS;
+ 		binode_flags &= ~BTRFS_INODE_NOCOMPRESS;
+ 
+-		comp = btrfs_compress_type2str(fs_info->compress_type);
+-		if (!comp || comp[0] == 0)
+-			comp = btrfs_compress_type2str(BTRFS_COMPRESS_ZLIB);
++		/*
++		 * Keep the algorithm recorded in the compression property,
++		 * otherwise changing an unrelated attribute would reset it to
++		 * the mount default, since FS_IOC_SETFLAGS callers write back
++		 * the whole flag set they got from FS_IOC_GETFLAGS and that
++		 * includes FS_COMPR_FL for any inode carrying the property.
++		 *
++		 * Inodes with the compress flag set but no property keep using
++		 * the mount default, so they behave as before.
++		 */
++		if (binode->prop_compress)
++			comp_type = binode->prop_compress;
++		else if (fs_info->compress_type)
++			comp_type = fs_info->compress_type;
++		else
++			comp_type = BTRFS_COMPRESS_ZLIB;
++		comp = btrfs_compress_type2str(comp_type);
+ 	} else {
+ 		binode_flags &= ~(BTRFS_INODE_COMPRESS | BTRFS_INODE_NOCOMPRESS);
+ 	}
