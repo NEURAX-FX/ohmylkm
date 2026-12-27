@@ -1,0 +1,69 @@
+From: Calvin Owens <calvin@wbinvd.org>
+Date: Mon, 25 Aug 2025 18:32:04 +0930
+Subject: [PATCH] btrfs: accept and ignore compression level for lzo
+
+The compression level is meaningless for lzo, but before commit
+3f093ccb95f30 ("btrfs: harden parsing of compression mount options"),
+it was silently ignored if passed.
+
+After that commit, passing a level with lzo fails to mount:
+
+    BTRFS error: unrecognized compression value lzo:1
+
+It seems reasonable for users to expect that lzo would permit a numeric
+level option, as all the other algos do, even though the kernel's
+implementation of LZO currently only supports a single level. Because it
+has always worked to pass a level, it seems likely to me that users in
+the real world are relying on doing so.
+
+This patch restores the old behavior, giving "lzo:N" the same semantics
+as all of the other compression algos.
+
+To be clear, silly variants like "lzo:one", "lzo:the_first_option", or
+"lzo:armageddon" also used to work. This isn't meant to suggest that
+any possible mis-interpretation of mount options that once worked must
+continue to work forever. This is an exceptional case where it makes
+sense to preserve compatibility, both because the mis-interpretation is
+reasonable, and because nothing tangible is sacrificed.
+
+Finally update btrfs_show_options() to ignore the level of LZO, as it
+is only the default level without any extra meaning.
+
+Fixes: 3f093ccb95f30 ("btrfs: harden parsing of compression mount options")
+Reviewed-by: Daniel Vacek <neelx@suse.com>
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Calvin Owens <calvin@wbinvd.org>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+
+Upstream-commit: 6db1df415d73fcad12134a54f97dc6c8a64ab181
+---
+diff --git a/fs/btrfs/super.c b/fs/btrfs/super.c
+index 7a929cb26edec86b4cc068cf20a44ae5e50caa0b..5fc77614e800a0aebf378abc8c3b98b42652eefd 100644
+--- a/fs/btrfs/super.c
++++ b/fs/btrfs/super.c
+@@ -749,10 +749,13 @@ int btrfs_parse_options(struct btrfs_fs_info *info, char *options,
+ 				btrfs_clear_opt(info->mount_opt, NODATACOW);
+ 				btrfs_clear_opt(info->mount_opt, NODATASUM);
+ 				no_compress = 0;
+-			} else if (btrfs_match_compress_type(args[0].from, "lzo", false)) {
++			} else if (btrfs_match_compress_type(args[0].from, "lzo", true)) {
+ 				compress_type = "lzo";
+ 				info->compress_type = BTRFS_COMPRESS_LZO;
+-				info->compress_level = 0;
++				info->compress_level = btrfs_compress_str2level(
++						BTRFS_COMPRESS_LZO, args[0].from + 3);
++				if (args[0].from[3] == ':' && args[0].from[4])
++					btrfs_warn(info, "Compression level ignored for LZO");
+ 				btrfs_set_opt(info->mount_opt, COMPRESS);
+ 				btrfs_clear_opt(info->mount_opt, NODATACOW);
+ 				btrfs_clear_opt(info->mount_opt, NODATASUM);
+@@ -1578,7 +1581,7 @@ static int btrfs_show_options(struct seq_file *seq, struct dentry *dentry)
+ 			seq_printf(seq, ",compress-force=%s", compress_type);
+ 		else
+ 			seq_printf(seq, ",compress=%s", compress_type);
+-		if (info->compress_level)
++		if (info->compress_level && info->compress_type != BTRFS_COMPRESS_LZO)
+ 			seq_printf(seq, ":%d", info->compress_level);
+ 	}
+ 	if (btrfs_test_opt(info, NOSSD))
